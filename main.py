@@ -7,12 +7,22 @@
     python main.py --quick          a few-minute end-to-end smoke test (throw-away models)
     python main.py --retrain        retrain the FP32 models instead of using checkpoints/
     python main.py --figures-only   redraw the figures from the existing results/results.csv
+    python main.py --device cpu     force a device (default: CUDA, then Apple MPS, then CPU)
 
 Steps:
   1. data.prepare_booksum()   download BookSum, tokenize it with our BPE tokenizer (cached)
   2. train.train_model()      only for model sizes that have no checkpoint in checkpoints/
   3. experiments.EXPERIMENTS  each returns result rows; all rows go to results/results.csv
   4. plots.make_all()         figures in results/figures/
+
+This file only orchestrates. It holds no model, quantizer or metric code: the experiments are
+defined in experiments.py, the metrics in evaluate.py, the quantizer in quant/ and the FP32
+model in gpt/. What it adds is the order of the steps, the choice of experiments and of the
+models they need, and the bookkeeping of the results file (a partial rerun replaces only the
+rows of the experiments that were run again).
+
+The study is post-training quantization, so training (step 2) is a prerequisite and not part
+of an experiment: the experiments load FP32 checkpoints and none of them trains or fine-tunes.
 
 Seeds are fixed everywhere (training, calibration subset, random channel draws, sampling,
 bootstrap), so a rerun on the same machine reproduces the tables. Timings and the last digits
@@ -30,6 +40,7 @@ import data
 import train
 from experiments import BASELINE, EXPERIMENTS, FIELDS, Context
 
+# directory of this file: results are written next to the code, whatever the working directory
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # E1-E4 share one FP32 baseline and E5 repeats the sweep on three model sizes: these five are
@@ -43,18 +54,30 @@ def select_experiments(only, skip, with_e6):
 
     param only    : names given with --only, or None to take the default set
     param skip    : names given with --skip
-    param with_e6 : True adds the optional experiments to the default set
+    param with_e6 : True adds the optional experiments to the default set. It has no effect
+                    when `only` is given, because --only already names exactly what to run.
+    returns a list of keys of experiments.EXPERIMENTS ("e1" ... "e6"). A name given to both
+    --only and --skip is left out.
     """
     if only:
         chosen = only
     else:
+        # the default set: every experiment that is not optional, plus the optional ones on request
         chosen = [name for name in EXPERIMENTS if with_e6 or name not in OPTIONAL_EXPERIMENTS]
     # iterate over EXPERIMENTS, not over `chosen`, so the order never depends on the command line
     return [name for name in EXPERIMENTS if name in chosen and name not in skip]
 
 
 def parse_args():
+    """Define and parse the command line (the module docstring lists typical calls).
+
+    returns an argparse.Namespace with the attributes only, skip, with_e6, device, quick,
+    retrain and figures_only
+    """
+    # the first line of the module docstring doubles as the description shown by --help
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    # The valid names are the keys of the EXPERIMENTS registry, so argparse rejects a mistyped
+    # experiment before any data is loaded or any model is trained.
     parser.add_argument("--only", nargs="+", choices=list(EXPERIMENTS), metavar="EXP",
                         help="run only these experiments (e1 ... e6)")
     parser.add_argument("--skip", nargs="+", choices=list(EXPERIMENTS), default=[], metavar="EXP",
@@ -72,20 +95,47 @@ def parse_args():
 
 
 def ensure_checkpoints(sizes, device, retrain=False, quick=False):
-    """Train every requested model size that has no checkpoint yet (or all, with --retrain)."""
+    """Train every requested model size that has no checkpoint yet (or all, with --retrain).
+
+    param sizes   : keys of train.MODEL_SIZES ("small", "medium", "large")
+    param device  : torch device to train on
+    param retrain : True trains every requested size again, even if its checkpoint exists
+    param quick   : True trains with a much smaller token budget (smoke test). Validation then
+                    runs every 40 steps instead of the recipe's 250, so that the short run still
+                    reaches several validation passes, which is where checkpoints are saved.
+                    All other settings of train.RECIPE are unchanged.
+    """
     for size in sizes:
+        # checkpoint_path() follows train.set_output_dirs(), so with --quick this looks in
+        # results_quick/checkpoints/ and never at the real checkpoints
         if retrain or not os.path.exists(train.checkpoint_path(size)):
+            # the dict overrides two entries of train.RECIPE; None means the recipe as it is
             recipe = dict(token_budget=2_000_000, eval_every=40) if quick else None
             train.train_model(size, device, recipe)
 
 
 def write_results(rows, path, replaced_experiments):
-    """Write rows to the results CSV, keeping rows of experiments that were not rerun."""
+    """Write rows to the results CSV, keeping rows of experiments that were not rerun.
+
+    The file is rewritten as a whole: old rows of the experiments that were just run are
+    dropped and the new rows take their place, so the file never holds two generations of the
+    same experiment. plots.load_results() reads the file back for the figures and the summary
+    tables.
+
+    param rows                 : result rows (dicts) of the experiments run now. A row may omit
+                                 the columns that do not apply to it.
+    param path                 : the CSV file, results.csv in the output directory
+    param replaced_experiments : set of labels as stored in the "experiment" column ("E1" ...
+                                 "E6") whose existing rows are to be replaced
+    """
     kept = []
     if os.path.exists(path):
         with open(path, newline="") as f:
+            # rows read back are dicts of strings; they are written out again unchanged
             kept = [r for r in csv.DictReader(f) if r["experiment"] not in replaced_experiments]
     with open(path, "w", newline="") as f:
+        # FIELDS fixes the column order. restval fills the columns a row does not have, e.g.
+        # the speed and memory columns of an experiment that measures quality only.
         writer = csv.DictWriter(f, fieldnames=FIELDS, restval="")
         writer.writeheader()
         writer.writerows(sorted(kept + rows, key=lambda r: r["experiment"]))   # stable: keeps run order
@@ -93,7 +143,12 @@ def write_results(rows, path, replaced_experiments):
 
 
 def main():
+    """Run the pipeline of the module docstring: data, checkpoints, experiments, CSV, figures.
+
+    With --figures-only the first three steps are skipped and only the figures are redrawn.
+    """
     args = parse_args()
+    # a smoke test gets its own output directory, so it can never overwrite the real results
     out_dir = os.path.join(ROOT, "results_quick" if args.quick else "results")
     os.makedirs(out_dir, exist_ok=True)
     results_csv = os.path.join(out_dir, "results.csv")
@@ -102,23 +157,40 @@ def main():
         train.set_output_dirs(os.path.join(out_dir, "checkpoints"), os.path.join(out_dir, "training"))
 
     if not args.figures_only:
+        # One device for training and for every quality number of the run: an explicit --device,
+        # otherwise the best one available. Generation speed is measured on the CPU as well and
+        # peak memory on the CPU only (see experiments.py).
         device = torch.device(args.device) if args.device else train.pick_device()
         selected = select_experiments(args.only, args.skip, args.with_e6)
         print(f"device: {device}; torch {torch.__version__}; experiments: {' '.join(selected)}")
 
+        # returns at once when data/ was already built with the same settings
         data.prepare_booksum()
-        sizes = list(train.MODEL_SIZES) if "e5" in selected else [BASELINE]
+        # E5 compares all three model sizes; E1-E4 need only their common baseline; E6 uses the
+        # pretrained GPT-2 and none of our checkpoints
+        if "e5" in selected:
+            sizes = list(train.MODEL_SIZES)
+        elif any(name not in OPTIONAL_EXPERIMENTS for name in selected):
+            sizes = [BASELINE]
+        else:
+            sizes = []
         ensure_checkpoints(sizes, device, args.retrain, args.quick)
 
+        # The context loads the held-out and calibration rows once and caches each FP32 model
+        # and its FP32 evaluation, so all experiments compare against the same reference.
         ctx = Context(device, out_dir, quick=args.quick)
         rows = []
         for name in selected:
             t0 = time.time()
+            # the title is the first docstring line of the experiment function
             print(f"\n=== {name.upper()}: {EXPERIMENTS[name].__doc__.strip().splitlines()[0]}")
             rows += EXPERIMENTS[name](ctx)
             print(f"=== {name.upper()} finished in {time.time() - t0:.0f}s")
+        # the registry keys are lower case ("e1"), the labels in the CSV upper case ("E1")
         write_results(rows, results_csv, {name.upper() for name in selected})
 
+    # The figures are always drawn from the CSV on disk, not from `rows`, so a full run and a
+    # later --figures-only run produce them from the same data.
     import plots                                   # imported late: needs matplotlib only here
     plots.make_all(out_dir)
 

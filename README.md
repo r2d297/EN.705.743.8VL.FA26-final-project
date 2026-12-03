@@ -5,4 +5,188 @@ Language Models (Johns Hopkins University, Fall 2026).
 
 Team: Lihua He, Alex Wang
 
-The implementation, the instructions to run it and the results will be added to this repository.
+We take the GPT built in the course assignments, train it in FP32, and then store its weights
+in fewer bits (FP16, INT8, INT4) **without any retraining**. The quantizer is written by hand
+in PyTorch: no `torch.ao.quantization`, no `bitsandbytes`. Five experiments measure what each
+format costs in language-modeling quality and what it buys in storage, memory and speed; a
+sixth, optional one applies the same quantizer to the pretrained GPT-2.
+
+## Quick start
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate        # Python 3.10 or newer
+pip install -r requirements.txt
+
+python -m pytest tests/test_quant.py -q   # 49 unit tests of the quantizer, a few seconds
+python main.py --quick                    # end-to-end smoke test, a few minutes
+python main.py                            # the study: every table and figure of E1-E5
+```
+
+`main.py` needs an internet connection the first time, to download the BookSum corpus from the
+Hugging Face Hub (cached afterwards). No account or token is required.
+
+The trained FP32 models are included in `checkpoints/`, so `python main.py` does not train
+anything by default. Add `--retrain` to train the three models from scratch first.
+
+| Command | What it does |
+|---|---|
+| `python main.py` | data preparation, E1-E5, figures and tables |
+| `python main.py --with-e6` | the same plus E6, the optional pretrained GPT-2 extension (downloads GPT-2 and WikiText-2) |
+| `python main.py --only e1 e2` | rerun some experiments; their rows replace the old ones in the CSV |
+| `python main.py --skip e5` | leave experiments out |
+| `python main.py --retrain` | retrain the FP32 models first, then run the experiments |
+| `python main.py --quick` | smoke test: trains three tiny throw-away models, evaluates a slice of the test set, writes to `results_quick/` (never touches `checkpoints/` or `results/`) |
+| `python main.py --figures-only` | redraw figures and tables from the existing `results/results.csv` |
+| `python main.py --device cpu` | force a device (default: CUDA, then Apple MPS, then CPU) |
+| `python train.py medium` | train a single model size |
+| `python data.py` | rebuild the tokenizer and the packed datasets |
+
+## Baseline and evaluation settings
+
+Every quantized model in E1-E4 is derived from **one** FP32 checkpoint, `checkpoints/gpt_medium.pt`,
+and compared with it under one evaluation setup. Nothing but the weight format changes between
+two rows of the results.
+
+- **Baseline.** The course-provided GPT weights were not available, so, as planned in the
+  proposal, the `medium` model trained here (4 layers, d_model 256, 4.25M parameters) is the
+  FP32 baseline of E1-E4. It is also the middle model of E5.
+- **Held-out text.** 1,400 non-overlapping 256-token windows spread evenly over the 17 test
+  books: 358,400 predicted tokens. The same windows are used for every configuration.
+- **Checkpoint selection.** 800 windows from the 19 validation books, used only to pick each
+  model's checkpoint (lowest validation loss). The test books are never used for a decision.
+- **Calibration (E4).** 64 sequences of 256 tokens drawn from the training books.
+- **Seeds.** Fixed for training, the calibration subset, the random channel draws, sampling and
+  the bootstrap.
+- **Device.** All quality numbers of one run come from one device. Speed is measured on the CPU
+  and, if present, on the GPU of the same machine; memory on the CPU.
+
+## Experiments
+
+| | Experiment | Configurations | Hypotheses |
+|---|---|---|---|
+| E1 | Precision sweep | FP32, FP16, INT8, INT4 with per-channel scales, on the baseline; adds memory, speed and text samples | H1, H2, H5 |
+| E2 | Scale granularity | one scale per tensor, per output channel, or per group of 128 / 64 / 32 weights, at INT8 and INT4 | H1, H3 |
+| E3 | Layer sensitivity | INT4 on one component at a time: token embedding, position embedding, W_qkv, W_o, MLP, output head; then a mixed-precision check (the most sensitive component in INT8, the rest INT4) | H4 |
+| E4 | Outlier-aware INT4 | per-channel INT4 with 1% / 2% / 5% of each linear layer's input channels kept in FP16, chosen by calibration activation size, by weight norm, or at random (5 draws) | H3 |
+| E5 | Model size | the precision sweep on three models (0.9M, 4.2M, 12.3M parameters) trained with one recipe, each compared with its own FP32 version | H6 |
+| E6 | Pretrained GPT-2 (optional) | E1 and E2 on GPT-2 small (124M) on WikiText-2, then INT4 on one component at a time and the outlier-aware variant; not part of the default run | exploratory |
+
+## What the code produces
+
+Everything lands in `results/`:
+
+| File | Content |
+|---|---|
+| `results.csv` | one row per evaluated configuration (all experiments); the single source for every number in the report |
+| `summary.md` | the same numbers as readable tables, one per experiment |
+| `samples.md` | text generated by each precision from the same prompts and seed (qualitative comparison) |
+| `figures/fig_e1_precision.png` | E1: storage, peak memory, perplexity change and speed per precision |
+| `figures/fig_e2_granularity.png` | E2: perplexity change for each scale granularity (with a GPT-2 panel if E6 was run) |
+| `figures/fig_e3_sensitivity.png` | E3: perplexity change when one component is INT4 |
+| `figures/fig_e4_outliers.png` | E4: protected channels chosen by activation / weight norm / at random, and the distribution of calibration scores |
+| `figures/fig_e5_model_size.png` | E5: perplexity change on the three model sizes |
+| `figures/fig_e6_outliers.png` | E6 only: the E4 figure for pretrained GPT-2 |
+| `figures/fig_weight_histogram.png` | weights of one matrix against the INT4 grid; use of the 15 codes |
+| `figures/fig_training.png` | validation loss of the three FP32 models |
+| `figures/fig_architecture.png` | block diagram of the model and of the quantize / dequantize path |
+| `training/<size>_log.csv`, `<size>_summary.json` | training curve and recipe of each FP32 model |
+| `e4_activation_scores.pt` | per-channel calibration statistics of the baseline (E4) |
+
+Columns of `results.csv`:
+
+| Column | Meaning |
+|---|---|
+| `experiment`, `model`, `config` | E1-E6; `small` / `medium` / `large` / `gpt2-small`; readable name of the format |
+| `precision`, `granularity`, `group_size` | `fp32` / `fp16` / `int8` / `int4`; `per_tensor` / `per_channel` / `group`; weights per scale |
+| `components` | E3 / E6: the single component that was quantized (`mixed:<component>` for the mixed-precision row) |
+| `protect_mode`, `protect_fraction`, `seed` | E4: how the FP16 channels were chosen, what share, which random draw |
+| `ppl`, `ppl_fp32` | held-out perplexity of this configuration and of its FP32 original |
+| `rel_ppl`, `rel_ppl_lo`, `rel_ppl_hi` | `ppl / ppl_fp32 - 1` and its 95% paired-bootstrap interval |
+| `top1_agreement`, `kl` | share of positions with the same argmax token as FP32; mean KL(FP32 ‖ quantized) in nats |
+| `storage_mb`, `compression` | bytes of the whole state dict (codes, scales, biases, LayerNorm) in MB (10^6 bytes); FP32 size divided by it |
+| `bits_per_weight`, `scales_mb`, `protected_mb` | storage cost per quantized weight including overhead; the overhead itself |
+| `peak_mem_mb`, `transient_mem_mb` | E1: peak allocated tensor memory while generating on CPU; the part that is not stored weights |
+| `tok_s_cpu`, `tok_s_gpu` | generation speed in tokens per second (CPU; and MPS or CUDA if present) |
+| `eval_tokens` | number of predicted tokens the row was scored on |
+
+## How the quantizer works
+
+Symmetric absmax round-to-nearest uniform quantization. For a group of weights that share one
+scale, with `qmax = 127` (INT8) or `7` (INT4):
+
+```
+scale = max|w| / qmax
+code  = clamp(round(w / scale), -qmax, +qmax)      stored as an integer
+w_hat = code * scale                               recomputed in FP32 inside forward
+```
+
+- **Granularity** is which weights share a scale: the whole matrix, one row (output channel),
+  or `group_size` consecutive weights of a row. Finer scales fit the weights better but cost
+  storage: one FP32 scale per 32 INT4 weights adds 1 bit per weight.
+- **INT4 really takes 4 bits.** Two codes are packed into each byte (`pack_int4`), row by row,
+  so an embedding lookup can still fetch whole rows.
+- **Only the weights change.** Quantized layers convert their weights back to FP32 in `forward`
+  and then run the same FP32 arithmetic as the baseline; activations, biases and LayerNorm
+  parameters stay FP32. The difference from the baseline is exactly the rounding error.
+- **Outlier-aware variant (E4).** A calibration pass records the largest absolute activation of
+  every input channel of every linear layer. The weight columns of the top-scoring channels are
+  stored in FP16 next to the INT4 codes and excluded from the scale.
+
+## Layout
+
+```
+main.py             entry point: runs data preparation, experiments, figures
+experiments.py      E1-E6, one function each
+evaluate.py         perplexity, agreement with FP32, bootstrap interval, speed, peak memory, sampling
+train.py            training loop and the shared recipe for the three FP32 models
+data.py             BookSum / WikiText-2 download, cleaning, tokenization, packing
+plots.py            figures and summary tables
+quant/              the quantizer (all written for this project)
+  quantizer.py        scales, codes, dequantization, INT4 bit packing (pure functions)
+  layers.py           QuantSpec, QuantizedWeight, QuantizedLinear / Embedding / MHA
+  convert.py          quantize_model(): swap modules of a trained GPT (optionally mixed precision); storage accounting
+  calibrate.py        activation statistics and channel selection for E4
+  hf_gpt2.py          E6: applies the same quantizer, calibration and channel selection in place to Hugging Face GPT-2
+gpt/                the FP32 model from the assignments
+  linear.py, embedding.py, mha.py, gpt.py     Assignments 1-4 (CustomLinear, CustomEmbedding, CustomMHA, GPTModel)
+  tokenizer.py, tokenizer_trainer.py          Assignment 2 BPE tokenizer
+  sampler.py                                  Assignment 7 sampler
+tests/test_quant.py 49 unit tests of quant/ (invariants, layers, storage accounting, GPT-2 path)
+tokenizer/          vocab.txt and merges.json (vocabulary 2,000, trained on the BookSum training books)
+checkpoints/        gpt_small.pt, gpt_medium.pt, gpt_large.pt (FP32, lowest validation loss)
+results/            outputs of the full run (see above)
+```
+
+The model code is the assignment code with two small additions: `GPTModel` remembers its
+constructor arguments so a checkpoint can rebuild it, and `CustomMHA` passes the attention
+output through a parameter-free `Identity` (`pre_o`) before `W_o`, which gives the calibration
+code a place to hook. Neither changes the computation.
+
+## Data and models
+
+- **BookSum** (`ubaada/booksum-complete-cleaned`, config `books`): 151 training, 19 validation
+  and 17 test books, split by book, so no chapter of a test book is seen in training. Text is
+  cleaned as in Assignment 2 (newlines to spaces, whitespace collapsed) and tokenized with our
+  Assignment 2 BPE tokenizer, trained on the training books only. That gives 22.6M training
+  tokens.
+- **Models**: `GPTModel` with 8 heads, context 256, vocabulary 2,000. small = 2 layers,
+  d_model 128 (0.94M parameters); medium = 4 layers, d_model 256 (4.25M); large = 6 layers,
+  d_model 384 (12.27M).
+- **One training recipe for all three**, fixed before any model was trained: AdamW (peak
+  learning rate 6e-4, weight decay 0.01), 300 warmup steps then cosine decay to 10% of the peak,
+  batches of 64 x 256 tokens, 100M tokens (4.4 epochs), dropout 0.1, gradient clipping at 1.0,
+  seed 0. Validation every 250 steps; the checkpoint with the lowest validation loss is kept.
+- **GPT-2 small** (E6 only) is loaded with `transformers` and evaluated on the WikiText-2 raw
+  test set in non-overlapping 1,024-token windows. Its calibration data are 16 windows of the
+  WikiText-2 training split.
+
+## Reproducibility notes
+
+- Rerunning on the same machine reproduces `results.csv` except for the timing columns, which
+  vary by a few percent between runs.
+- Perplexities depend slightly on the device (CPU, MPS and CUDA round differently); differences
+  appear in the third or fourth significant digit and do not change any conclusion.
+- `peak_mem_mb` is allocated tensor memory (model storage plus the peak of transient
+  allocations, tracked with the PyTorch profiler on CPU), not process memory.
+- Tested with Python 3.12 on macOS (Apple M4 Max) with the package versions pinned in
+  `requirements.txt`.
