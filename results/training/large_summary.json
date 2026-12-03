@@ -1,0 +1,29 @@
+{
+  "size": "large",
+  "parameters": 12274640,
+  "d_model": 384,
+  "n_heads": 8,
+  "layers": 6,
+  "recipe": {
+    "vocab_size": 2000,
+    "seq_len": 256,
+    "batch_size": 64,
+    "token_budget": 100000000,
+    "peak_lr": 0.0006,
+    "warmup_steps": 300,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "dropout": 0.1,
+    "eval_every": 250,
+    "seed": 0
+  },
+  "device": "mps",
+  "torch_version": "2.15.0",
+  "total_steps": 6103,
+  "epochs": 4.4450109249817915,
+  "duration_min": 24.661626533667246,
+  "best_val_loss": 3.5900726985931395,
+  "best_step": 6103,
+  "final_val_loss": 3.5900726985931395,
+  "final_train_loss": 3.160728931427002
+}

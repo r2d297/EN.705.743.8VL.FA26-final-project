@@ -18,8 +18,8 @@ python3.12 -m venv .venv && source .venv/bin/activate     # Python 3.12 (the pin
 pip install -r requirements.txt
 
 python -m pytest tests -q                 # 59 unit tests (quantizer and data handling), a few seconds
-python main.py --quick                    # end-to-end smoke test, a few minutes
-python main.py                            # the study: every table and figure of E1-E5
+python main.py --quick                    # end-to-end smoke test, about 3 minutes
+python main.py                            # the study: every table and figure of E1-E5, about 5 minutes
 ```
 
 `main.py` needs an internet connection the first time, to download the BookSum corpus from the
@@ -29,7 +29,9 @@ to one snapshot of the dataset, and the rebuilt data are compared with the finge
 measured on.
 
 The trained FP32 models are included in `checkpoints/`, so `python main.py` does not train
-anything by default. Add `--retrain` to train the three models from scratch first.
+anything by default. Add `--retrain` to train the three models from scratch first (about 42
+more minutes: 5, 12 and 25 minutes for the small, medium and large model). All times were
+measured on an Apple M4 Max with the MPS backend.
 
 | Command | What it does |
 |---|---|
@@ -43,6 +45,21 @@ anything by default. Add `--retrain` to train the three models from scratch firs
 | `python main.py --device cpu` | force a device (default: CUDA, then Apple MPS, then CPU) |
 | `python train.py medium` | train a single model size |
 | `python data.py` | rebuild the tokenizer and the packed datasets |
+
+## Headline results
+
+From `results/summary.md`, the baseline model (4.25M parameters) with per-channel scales:
+
+| Format | Stored size | Compression | Perplexity | Change vs FP32 | Top-1 agreement with FP32 |
+|---|---|---|---|---|---|
+| FP32 | 16.99 MB | 1.00x | 40.41 | | |
+| FP16 | 8.52 MB | 1.99x | 40.41 | +0.00% | 99.9% |
+| INT8 | 4.34 MB | 3.92x | 40.43 | +0.03% | 98.2% |
+| INT4 | 2.22 MB | 7.66x | 44.85 | +10.97% | 72.1% |
+
+Finer scales recover part of the INT4 loss: +49.95% with one scale per tensor, +10.97% per
+output channel, +6.23% with one scale per 32 weights. `results/summary.md` has the tables of
+all five experiments.
 
 ## Baseline and evaluation settings
 

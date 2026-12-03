@@ -167,9 +167,12 @@ def check_same_baseline(ctx, path, replaced_experiments):
         return
     with open(path, newline="") as f:
         kept = [r for r in csv.DictReader(f) if r["experiment"] not in replaced_experiments]
-    # one kept row per model of ours is enough: all rows of a model share its FP32 numbers
-    reference = {r["model"]: r for r in kept if r["model"] in train.MODEL_SIZES}
-    for model, row in reference.items():
+    # Rows of one model that were measured together carry identical FP32 numbers, so one row
+    # per distinct (model, FP32 perplexity, token count) is enough; every distinct combination
+    # among the kept rows has to match the model loaded now.
+    reference = {(r["model"], r["ppl_fp32"], r["eval_tokens"]): r
+                 for r in kept if r["model"] in train.MODEL_SIZES}
+    for (model, _, _), row in reference.items():
         if not os.path.exists(train.checkpoint_path(model)):
             continue                       # this run does not use the model, nothing to compare
         now = ctx.fp32_eval(model)
