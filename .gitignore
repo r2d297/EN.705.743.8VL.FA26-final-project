@@ -1,0 +1,21 @@
+# Course hand-outs and other students' sample reports: not ours to publish
+final_project要求_samples/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Downloaded and regenerated data (rebuilt by the code), run logs, smoke-test output
+data/
+logs/
+results_quick/
+
+# OS and editor files
+.DS_Store
+~$*
+.vscode/
+.idea/
