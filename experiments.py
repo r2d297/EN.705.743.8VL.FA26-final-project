@@ -61,9 +61,9 @@ from quant.hf_gpt2 import (GPT2_COMPONENTS, collect_gpt2_input_absmax, fake_quan
                            gpt2_storage_report, select_gpt2_channels)
 from train import MODEL_SIZES, checkpoint_path
 
-# A key of train.MODEL_SIZES. E1-E4 pass this one name to Context.fp32_model() and to
-# quality_row(), which is what gives the four experiments a single FP32 reference.
-BASELINE = "medium"          # the model used for E1-E4
+# The model of E1-E4, a key of train.MODEL_SIZES. All four pass this one name to
+# Context.fp32_model() and to quality_row(), which gives them a single FP32 reference.
+BASELINE = "medium"
 
 # "fp32" means "leave the weights alone": quantize_model() then returns an unchanged copy, so
 # an FP32 row goes through exactly the same measurement code as the quantized rows.
@@ -116,13 +116,17 @@ SAMPLE_PROMPTS = [
 #                       the FP32 model's
 #     kl                mean KL(FP32 || quantized) per position, in nats
 #
-#   storage (MB = 1e6 bytes; counted from the state_dict for our models, estimated in E6)
-#     storage_mb        the whole model, including what stays in FP32 (biases, LayerNorm)
+#   storage (MB = 1e6 bytes; counted from the state_dict for our models, estimated in E6, and
+#   left empty in the single-component rows of E6)
+#     storage_mb        the whole model, including what stays in FP32 (biases, LayerNorm and
+#                       any matrix that was not quantized)
 #     compression       stored bytes of the FP32 model / stored bytes of this model
 #     bits_per_weight   bits spent per quantized weight, scales and protected columns included
-#     scales_mb         the FP32 scale factors alone
-#     protected_mb      the FP16 protected columns and their indices alone
-#     quantized_weights number of weights stored in reduced precision
+#     scales_mb         the FP32 scale factors alone (E1-E5)
+#     protected_mb      the FP16 protected columns and their indices alone (E1-E5)
+#     quantized_weights number of weights in the matrices held in reduced precision, their
+#                       protected columns included; 0 in an FP32 row of E1 or E5. E6 counts
+#                       every weight matrix of GPT-2 here, also in its FP32 row.
 #
 #   run time, and the size of the evaluation
 #     peak_mem_mb       peak tensor memory while generating on the CPU (E1): the stored bytes
@@ -147,8 +151,8 @@ class Context:
     main.py builds one Context and passes it to every experiment. Because the test windows are
     loaded once here and the FP32 models and their losses are cached here, E1-E5 are scored on
     the same windows, and experiments that use the same model are compared with the same FP32
-    numbers. (E6 takes only the device and the output directory from here: it loads GPT-2 and
-    WikiText-2 itself.)
+    numbers. (E6 takes only the device, the output directory and the quick flag from here: it
+    loads GPT-2 and WikiText-2 itself.)
 
     Attributes:
         device      torch.device the models are evaluated on
@@ -157,11 +161,15 @@ class Context:
         test_rows   uint16 array (n_windows, seq_len + 1) of held-out token ids; one row is one
                     non-overlapping window: its first seq_len tokens are the inputs and its
                     last seq_len tokens the targets
+        val_rows    uint16 array of the same row length, from the validation books; used when
+                    an experiment has to choose something (E3 picks the component of its
+                    mixed-precision follow-up), so that no choice is made on the test rows
         calib_rows  uint16 array of the same row length, drawn from the training books; used
                     only to collect the activation statistics of E4
         seq_len     number of predicted tokens per window
         tokenizer   the BPE tokenizer of our models (encodes the sample prompts in E1)
-        gen_prompt  list of 64 token ids, the prompt of every speed and memory measurement
+        gen_prompt  list of 64 token ids (the start of the first test window), the prompt of
+                    every speed and memory measurement
         gen_new     number of tokens generated in those measurements
         sample_new  number of tokens generated for each qualitative text sample of E1
     """
@@ -170,25 +178,30 @@ class Context:
         """
         param device  : torch.device used for evaluation (cpu, mps or cuda)
         param out_dir : existing directory that receives the side outputs
-        param quick   : True evaluates a fraction of the test windows and generates fewer tokens
+        param quick   : True keeps every 20th test window and generates fewer tokens
+
+        data.prepare_booksum() must have run before: the splits and the tokenizer are read
+        from disk here.
         """
         self.device = device
         self.out_dir = out_dir
         self.quick = quick
         self.test_rows = data.load_split("test")
         self.calib_rows = data.load_split("calib")
+        self.val_rows = data.load_split("val")
         if quick:                                    # smoke test: every 20th test window
             self.test_rows = self.test_rows[::20]
+            self.val_rows = self.val_rows[::20]
         # a row holds seq_len inputs and one extra token, so that every input has a target
         self.seq_len = self.test_rows.shape[1] - 1
         self.tokenizer = data.load_tokenizer()
         # The same prompt and the same number of new tokens for every model, so that timings
         # and memory peaks differ only through the weight format.
-        self.gen_prompt = self.test_rows[0, :64].tolist()     # fixed prompt for speed / memory
-        self.gen_new = 16 if quick else 192                   # 64 + 192 fills the 256 context
-        self.sample_new = 10 if quick else 60                 # new tokens per text sample (E1)
+        self.gen_prompt = self.test_rows[0, :64].tolist()
+        self.gen_new = 16 if quick else 192                   # 64 + 192 = 256, the context length
+        self.sample_new = 10 if quick else 60
         # caches keyed by model name: the FP32 models and their evaluate() results
-        self._models, self._fp32_eval = {}, {}
+        self._models, self._fp32_eval, self._fp32_val_ppl = {}, {}, {}
 
     def fp32_model(self, name):
         """The trained FP32 model `name`, loaded from its checkpoint on first use and cached.
@@ -213,6 +226,20 @@ class Context:
         if name not in self._fp32_eval:
             self._fp32_eval[name] = evaluate(self.fp32_model(name), self.test_rows, self.device)
         return self._fp32_eval[name]
+
+    def val_change(self, name, qmodel):
+        """Relative perplexity change of `qmodel` against FP32 model `name` on the validation rows.
+
+        The validation counterpart of the rel_ppl column, for choices made inside an
+        experiment. Nothing computed here is written to results.csv.
+
+        param name   : a key of train.MODEL_SIZES, the FP32 model `qmodel` was derived from
+        param qmodel : a quantized copy of that model, on self.device
+        returns ppl_quantized / ppl_fp32 - 1 on self.val_rows (the FP32 value is cached)
+        """
+        if name not in self._fp32_val_ppl:
+            self._fp32_val_ppl[name] = evaluate(self.fp32_model(name), self.val_rows, self.device)["ppl"]
+        return evaluate(qmodel, self.val_rows, self.device)["ppl"] / self._fp32_val_ppl[name] - 1
 
 
 def _spec_fields(spec):
@@ -247,13 +274,12 @@ def quality_row(ctx, experiment, model_name, qmodel, config, **fields):
     fp32 = ctx.fp32_model(model_name)
     base = ctx.fp32_eval(model_name)
     qmodel = qmodel.to(ctx.device)
-    # With reference=fp32, evaluate() runs both models on the same batches and compares their
-    # next-token distributions position by position (top-1 agreement and KL divergence). These
-    # two can reveal a change in the predictions that the perplexity, an average, hides.
+    # reference=fp32 adds top-1 agreement and KL divergence to the result. These two can reveal
+    # a change in the predictions that the perplexity, an average, hides.
     res = evaluate(qmodel, ctx.test_rows, ctx.device, reference=fp32)
     # Paired comparison: both arrays hold the summed NLL of the same windows, shape (n_windows,),
     # so the difficulty of each window cancels in the difference and the bootstrap interval
-    # measures only the effect of the rounding error.
+    # covers only the change that quantization causes.
     rel, low, high = relative_ppl_interval(res["nll_per_window"], base["nll_per_window"], ctx.seq_len)
     # Bytes of everything in the state_dict. Scales, biases and LayerNorm parameters are
     # counted, so `compression` is the ratio for the whole stored model and not the nominal
@@ -303,8 +329,9 @@ def runtime_fields(ctx, qmodel):
         fields["tok_s_gpu"] = generation_speed(qmodel, ctx.gen_prompt, ctx.gen_new, ctx.device)
     # the measurements move the model between devices; leave it on ctx.device for the caller
     qmodel.to(ctx.device)
-    print(f"      speed {fields['tok_s_cpu']:.0f} tok/s cpu, {fields.get('tok_s_gpu', float('nan')):.0f} tok/s "
-          f"{ctx.device.type};  peak memory {fields['peak_mem_mb']:.2f} MB", flush=True)
+    gpu_speed = f", {fields['tok_s_gpu']:.0f} tok/s {ctx.device.type}" if "tok_s_gpu" in fields else ""
+    print(f"      speed {fields['tok_s_cpu']:.0f} tok/s cpu{gpu_speed};  "
+          f"peak memory {fields['peak_mem_mb']:.2f} MB", flush=True)
     return fields
 
 
@@ -336,7 +363,7 @@ def e1_precision(ctx):
     rows, samples = [], []
     # Per-tensor INT4 belongs to E2, not to this sweep. It is quantized here as well only to
     # add the coarsest 4-bit format to the qualitative samples; it produces no result row.
-    specs = PRECISION_SWEEP + [QuantSpec("int4", "per_tensor")]     # the last one for the samples
+    specs = PRECISION_SWEEP + [QuantSpec("int4", "per_tensor")]
     for spec in specs:
         qmodel = quantize_model(model, spec)
         if spec in PRECISION_SWEEP:
@@ -345,7 +372,7 @@ def e1_precision(ctx):
             rows.append(row)
         # sample_text() reseeds NumPy, which the sampler draws from, on every call: each format
         # starts every prompt from the same random state, so the texts differ only through
-        # the weights
+        # the weights. It leaves qmodel on the CPU; the model is not used again after this.
         samples.append((spec.label, [sample_text(qmodel, ctx.tokenizer, p, n_new=ctx.sample_new)
                                      for p in SAMPLE_PROMPTS]))
     _write_samples(ctx, samples)
@@ -401,7 +428,6 @@ def e2_granularity(ctx):
     that choice and bits_per_weight its storage cost. The two per-channel rows are the same
     configurations as the INT8 and INT4 rows of E1.
     """
-    # the same cached FP32 model as in E1, E3 and E4
     model = ctx.fp32_model(BASELINE)
     rows = []
     for precision in ("int8", "int4"):
@@ -440,23 +466,30 @@ def e3_layer_sensitivity(ctx):
     """
     model = ctx.fp32_model(BASELINE)
     rows = []
+    val_change = {}            # component -> perplexity change on the validation rows
     for granularity in ("per_channel", "per_tensor"):
         spec = QuantSpec("int4", granularity)
         for component in COMPONENTS:
-            # components=(component,) quantizes that group only; the rest of the copy keeps
-            # its FP32 modules
+            # components=(component,) quantizes that group only; every other matrix of the
+            # copy stays in FP32
             qmodel = quantize_model(model, spec, components=(component,))
             rows.append(quality_row(ctx, "E3", BASELINE, qmodel, f"{spec.label}: {component}",
                                     components=component, **_spec_fields(spec)))
+            if granularity == "per_channel":
+                val_change[component] = ctx.val_change(BASELINE, qmodel)
 
     # Follow-up: if the effects add up, giving 8 bits to the most sensitive component alone
     # should remove about that component's share of the all-INT4 loss.
     # `worst` is the component with the largest perplexity increase among the six per-channel
-    # rows above. The mixed model stores it as per-channel INT8 and the other five components
-    # as per-channel INT4, so its row is to be compared with the all-INT4 per-channel row of
-    # E1 on one side and with the single-component row of `worst` on the other.
+    # single-component models. It is chosen on the VALIDATION rows: the mixed model is scored
+    # on the test rows, and a choice made on the same rows it is scored on would be biased.
+    # The mixed model stores `worst` as per-channel INT8 and the other five components as
+    # per-channel INT4, so its row is to be compared with the all-INT4 per-channel row of E1
+    # on one side and with the single-component row of `worst` on the other.
     int4, int8 = QuantSpec("int4", "per_channel"), QuantSpec("int8", "per_channel")
-    worst = max((r for r in rows if r["granularity"] == "per_channel"), key=lambda r: r["rel_ppl"])["components"]
+    worst = max(val_change, key=val_change.get)
+    print("  [E3] validation perplexity change per component: "
+          + ", ".join(f"{c} {v:+.2%}" for c, v in val_change.items()) + f" -> INT8 for {worst}")
     mixed = quantize_model(model, int4, overrides={worst: int8})
     rows.append(quality_row(ctx, "E3", BASELINE, mixed, f"mixed: {worst} INT8, rest INT4",
                             components=f"mixed:{worst}", precision="mixed", granularity="per_channel"))
@@ -682,8 +715,9 @@ def e6_gpt2(ctx):
     int4 = QuantSpec("int4", "per_channel")
     rows += [run(int4, (component,)) for component in GPT2_COMPONENTS]
 
-    # E4 on GPT-2: keep a few input channels of every linear layer in FP16. Calibration uses 16
-    # windows of the WikiText-2 *training* split, never the test windows.
+    # E4 on GPT-2: keep a few input channels of every linear layer in FP16. Calibration uses the
+    # first 16 windows (2 with --quick) of the WikiText-2 *training* split, never the test
+    # windows.
     calib = data.prepare_wikitext2("train", max_rows=2 if ctx.quick else 16)
     # long tensor (n_calib, 1024): inputs only, as in E4; split into batches of 4 windows
     calib = torch.from_numpy(calib[:, :-1].astype(np.int64)).to(ctx.device)

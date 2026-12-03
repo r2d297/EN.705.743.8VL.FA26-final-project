@@ -22,8 +22,10 @@ Files written (directories can be redirected with set_output_dirs):
     results/training/<size>_summary.json    parameter count, recipe, best step and losses
 
 Who uses this module:
-    main.py          train_model() for every requested size without a checkpoint (found with
-                     checkpoint_path()), pick_device(), and set_output_dirs() for --quick
+    main.py          train_model() for every model size the selected experiments need (all of
+                     MODEL_SIZES for E5, the baseline alone for E1-E4) that has no checkpoint
+                     yet (found with checkpoint_path()), or has one but --retrain is given;
+                     pick_device(); set_output_dirs() for --quick
     experiments.py   MODEL_SIZES (the sizes of E5) and checkpoint_path()
 
 Run directly to train one or more sizes:   python train.py medium   (or: small medium large)
@@ -73,7 +75,7 @@ RECIPE = dict(
     vocab_size=2000,
     seq_len=256,
     batch_size=64,
-    token_budget=100_000_000,   # input tokens processed (about four passes over the training books)
+    token_budget=100_000_000,   # input tokens processed (four to five passes over train.npy)
     peak_lr=6e-4,
     warmup_steps=300,
     weight_decay=0.01,
@@ -135,7 +137,7 @@ def cosine_with_warmup_lr_scheduler(opt, total_steps, warmup_steps):
     on. Small steps at the start protect the randomly initialized model while the gradients
     are large and Adam's running averages are still built from a few steps; the slow decay
     afterwards lets the weights settle. If total_steps is not larger than warmup_steps (the
-    --quick smoke test), the run ends inside the warmup and never reaches the peak.
+    --quick smoke test), the run ends inside the warmup and no update uses the peak rate.
     """
     def thunk(stepnum):
         """Factor applied to the peak rate after `stepnum` calls of scheduler.step()."""
@@ -191,10 +193,14 @@ def train_model(size, device=None, recipe=None, log_every=50):
 
     param size      : a key of MODEL_SIZES
     param device    : torch device (default: pick_device())
-    param recipe    : overrides for RECIPE, e.g. a smaller token_budget for a smoke test
+    param recipe    : dict of overrides for RECIPE, e.g. a smaller token_budget for a smoke
+                      test; None uses RECIPE unchanged
     param log_every : steps between two entries of the training log (steps with a validation
                       pass are always logged)
-    returns a summary dictionary (also written to results/training/<size>_summary.json)
+    returns a summary dictionary (also written to results/training/<size>_summary.json, next
+    to the training curve <size>_log.csv)
+
+    The paths above are the defaults; set_output_dirs() redirects both directories.
 
     Training always runs for the whole token budget. Early stopping is applied through the
     checkpoint instead: the file is overwritten whenever a validation pass gives a new lowest
@@ -208,7 +214,8 @@ def train_model(size, device=None, recipe=None, log_every=50):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     os.makedirs(TRAIN_LOG_DIR, exist_ok=True)
 
-    # fixes the weight initialization and the dropout masks
+    # fixes the weight initialization and the dropout masks (the batch order has its own
+    # generator below)
     torch.manual_seed(cfg["seed"])
     # max_seq_len = seq_len: the position table has exactly one entry per input position of a
     # training row, so every position the model can use has been trained
@@ -221,9 +228,11 @@ def train_model(size, device=None, recipe=None, log_every=50):
     seq_len, batch_size = cfg["seq_len"], cfg["batch_size"]
     # data/ may have been built with other settings: a wrong row width would train another
     # context length, and an id >= vocab_size would index past the embedding table
+    # (only the training rows are checked; val.npy comes from the same prepare_booksum() run)
     assert train_rows.shape[1] == seq_len + 1 and int(train_rows.max()) < cfg["vocab_size"]
     # A row has seq_len + 1 ids but gives seq_len predictions, so the budget counts seq_len
-    # tokens per row. steps_per_epoch is only used to report the run length in epochs.
+    # tokens per row. steps_per_epoch (full batches per pass over the rows) is only used to
+    # report the run length in epochs.
     tokens_per_step = batch_size * seq_len
     total_steps = cfg["token_budget"] // tokens_per_step
     steps_per_epoch = len(train_rows) // batch_size
@@ -237,8 +246,13 @@ def train_model(size, device=None, recipe=None, log_every=50):
     # the model, so all three sizes are trained on the same batches in the same order.
     rng = np.random.default_rng(cfg["seed"])          # row order, reshuffled every epoch
 
-    log = []                                          # (step, tokens, train_loss, lr, val_loss or "")
+    log = []                                          # step, tokens, train_loss, lr, val_loss or ""
     best_val, best_step = float("inf"), 0
+    # The best checkpoint so far is kept under a temporary name and only renamed when the run
+    # has finished. main.py decides whether a model needs training by the presence of the
+    # final file, so an interrupted run can never be mistaken for a trained model, and an
+    # interrupted --retrain leaves the previous complete checkpoint in place.
+    partial_path = checkpoint_path(size) + ".partial"
     recent = []                                       # training losses since the last log entry
     t0 = time.time()
     model.train()
@@ -255,15 +269,16 @@ def train_model(size, device=None, recipe=None, log_every=50):
         # does not depend on
         index = np.sort(order[cursor:cursor + batch_size])
         cursor += batch_size
-        # uint16 on disk -> int64, the index type cross_entropy requires for its targets
+        # uint16 on disk -> int64, which cross_entropy requires for its targets and which also
+        # indexes the embedding table
         batch = torch.from_numpy(train_rows[index].astype(np.int64)).to(device)   # (B, S+1)
         # Both are (B, S). Position t of `inputs` is trained to predict row token t + 1; the
         # causal attention mask hides later tokens, so one forward pass trains all S positions.
-        inputs, targets = batch[:, :-1], batch[:, 1:]  # targets are the inputs shifted by one
+        inputs, targets = batch[:, :-1], batch[:, 1:]
 
         opt.zero_grad()
         logits = model(inputs)                         # (B, S, V), V = vocab_size
-        # cross_entropy wants the class dimension second: (B, V, S) against targets (B, S)
+        # cross_entropy wants the class dimension second: (B, V, S) against targets (B, S).
         # The result is the mean over all B * S positions, in nats per token.
         loss = torch.nn.functional.cross_entropy(logits.transpose(1, 2), targets)
         loss.backward()
@@ -282,7 +297,7 @@ def train_model(size, device=None, recipe=None, log_every=50):
             val_loss = mean_loss(model, val_rows, device)
             if val_loss < best_val:
                 best_val, best_step = val_loss, step
-                save_checkpoint(model, checkpoint_path(size), size=size, step=step, val_loss=val_loss,
+                save_checkpoint(model, partial_path, size=size, step=step, val_loss=val_loss,
                                 tokens_seen=step * tokens_per_step)
         if step % log_every == 0 or val_loss != "":
             # The logged training loss is the mean over the batches since the previous entry,
@@ -314,6 +329,7 @@ def train_model(size, device=None, recipe=None, log_every=50):
                    final_train_loss=log[-1][2])
     with open(os.path.join(TRAIN_LOG_DIR, f"{size}_summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
+    os.replace(partial_path, checkpoint_path(size))      # the run is complete: publish the model
     print(f"[train:{size}] done in {duration / 60:.1f} min; best validation loss {best_val:.4f} "
           f"at step {best_step} -> {checkpoint_path(size)}")
     return summary

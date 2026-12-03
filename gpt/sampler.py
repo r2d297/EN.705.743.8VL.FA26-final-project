@@ -19,7 +19,6 @@ perplexity measurements do not use the sampler: they read the full distribution.
 Everything here works on NumPy arrays for a single sequence (no batching).
 """
 
-import torch
 import numpy as np
 
 '''
@@ -110,7 +109,8 @@ class Sampler:
 
 		param: previous_token_ids (int numpy array)
 			A one dimensional list of ids representing the previous tokens, for calculating
-			repetition penalties. Ids at or above the vocabulary size are ignored.
+			repetition penalties. Ids at or above the vocabulary size are ignored; a
+			negative id raises ValueError (np.bincount).
 
 		returns:
 			- the final probability distribution that this token is sampled from
@@ -141,7 +141,7 @@ class Sampler:
 		# dividing by a penalty only lowers a logit if the logit is positive, so shift
 		# the logits into the non-negative range before applying the penalties
 		# (softmax does not change when a constant is added to every logit, so the shift
-		# alone leaves the distribution as it was)
+		# alone leaves the distribution as it was; it is applied with or without penalties)
 		if logits.min() < 0.0:
 			logits = logits - logits.min()
 
@@ -149,7 +149,7 @@ class Sampler:
 		# occurred before shrinks, so the token loses probability to the others
 		logits = logits / temps
 
-		# temperature = 0 is treated as greedy decoding: all mass on the argmax of the penalized logits
+		# temperature = 0 is greedy decoding: all mass on the argmax of the penalized logits
 		if self.temperature == 0.0:
 			probs = np.zeros(vocab_size)
 			probs[np.argmax(logits)] = 1.0
@@ -166,7 +166,8 @@ class Sampler:
 
 		# sort by descending probability, remembering how to undo the sort
 		# The sort is stable: tokens with equal probability stay in token-id order, so the
-		# cut below is deterministic. undo_indices[t] is the rank of token t in sorted order.
+		# cut below does not depend on the sorting algorithm. undo_indices[t] is the rank of
+		# token t in sorted order.
 		indices = np.argsort(-probs, kind="stable")
 		undo_indices = np.argsort(indices)
 		sorted_probs = probs[indices]
@@ -183,7 +184,8 @@ class Sampler:
 		else:
 			cumulative = np.cumsum(sorted_probs)
 			# smallest index whose cumulative mass reaches top_p; keep tokens 0..idx
-			# (small tolerance so that e.g. 0.5 + 0.3 = 0.7999999... still counts as reaching 0.8)
+			# (small tolerance so that a rounded sum such as 0.7 + 0.1 = 0.7999999999999999
+			# still counts as reaching 0.8)
 			cutoff = int(np.searchsorted(cumulative, self.top_p - 1e-12, side="left")) + 1
 			cutoff = min(cutoff, vocab_size)
 
@@ -203,7 +205,7 @@ class Sampler:
 		'''
 		Draw one token id from the distribution of make_token_distribution (same parameters).
 
-		returns the sampled token id as a NumPy integer
+		returns the sampled token id, an integer in [0, vocabulary size)
 
 		The draw uses NumPy's global random generator, so calling np.random.seed() beforehand
 		makes it reproducible (evaluate.sample_text does this).

@@ -8,8 +8,8 @@ The ordered list of merges is what gpt/tokenizer.py replays to encode new text.
 
 In this project data.prepare_booksum() calls train_tokenizer() on the text of the training
 books only, so the validation and test books have no influence on the vocabulary. The two
-output files go to tokenizer/; training is skipped when that directory already holds a
-vocabulary of the requested size.
+output files go to tokenizer/; unless a rebuild is forced, training is skipped when that
+directory already holds a vocab.txt of the requested size.
 
 The assignment statement is kept below as it was handed out.
 """
@@ -55,11 +55,11 @@ def count_words(txt_file, base_set):
     except the first on a line is prefixed with a space.
 
     Words containing characters outside the base vocabulary are skipped.
-    Returns (word_counts, num_skipped).
 
     param txt_file : a string path to a UTF-8 text file
     param base_set : the set of single characters that may appear in a word
-    returns word_counts : a Counter {word string: number of occurrences}
+    returns (word_counts, num_skipped):
+            word_counts : a Counter {word string: number of occurrences}
             num_skipped : the number of word occurrences that were left out
 
     The pair statistics of BPE depend only on how often each distinct word occurs, so the
@@ -77,8 +77,6 @@ def count_words(txt_file, base_set):
             # leave no trace
             words = line.split()
             for i, w in enumerate(words):
-                # the space in front of a word becomes its first character; the first word
-                # of a line has no space in front of it
                 if i > 0:
                     w = " " + w
                 if all(c in base_set for c in w):
@@ -202,8 +200,8 @@ def train_tokenizer(txt_file, vocab_size, base_vocabulary, verbose=False, out_di
 
             # Take this word's contribution out for all of its old pairs, then put it back
             # for all of its new pairs. Pairs that the merge did not touch are subtracted and
-            # re-added with the same amount; what remains is the change caused by the merge:
-            # (a, b) disappears and the pairs around it now contain new_token.
+            # re-added with the same amount; the net change is that (a, b) disappears and the
+            # pairs around it now contain new_token.
             for pair, c in get_pairs(old_syms).items():
                 pair_counts[pair] -= c * cnt
                 # remove exhausted pairs, so that an empty pair_counts means "nothing left
@@ -219,9 +217,9 @@ def train_tokenizer(txt_file, vocab_size, base_vocabulary, verbose=False, out_di
         pair_to_words.pop(best, None)
 
         # 3c) record the merge and add the new subword to the vocabulary.
-        # Two different merges can spell the same string, e.g. ("a", "bc") and ("ab", "c").
-        # The merge is recorded each time but the token is added only once, so there can be
-        # more merges than new vocabulary entries.
+        # The membership test is a guard: should a merge spell a string that is already a
+        # token, the merge is still recorded but the token is not listed a second time, so
+        # every line of vocab.txt is unique and the line number can serve as the token id.
         merges.append((a, b))
         if new_token not in vocab_set:
             vocab.append(new_token)

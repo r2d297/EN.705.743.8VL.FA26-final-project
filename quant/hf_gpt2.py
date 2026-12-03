@@ -12,7 +12,8 @@ Two details of the Hugging Face implementation matter:
     in our own model.
   * The token embedding and the output head share one matrix (weight tying). It is quantized
     once and counted once. Its rows are tokens (the output channels of the head) and its
-    columns are the 768 dimensions of the residual stream (the input channels of the head).
+    columns are the n_embd dimensions of the residual stream (the input channels of the head;
+    768 in GPT-2 small).
 
 Everything below therefore works on matrices viewed as (output channels, input channels):
 scales are shared along a row (or a group inside a row) and the protected channels of the
@@ -153,6 +154,8 @@ def collect_gpt2_input_absmax(model, batches):
 
     returns {matrix name: (in_features,) tensor}, float32 on the CPU, with the names of
     _matrices(). "wpe" has no entry because the position table has no input activation.
+    The keys appear in the order in which the layers first run (the blocks, then "wte"), and
+    the dict is empty when `batches` is empty.
     """
     stats, handles = {}, []
 
@@ -161,8 +164,7 @@ def collect_gpt2_input_absmax(model, batches):
         def hook(_module, inputs):
             """Fold one batch into the running per-channel maximum; inputs[0] is the
             activation tensor (batch, seq_len, in_features) the hooked layer receives."""
-            # merge batch and position, (batch * seq_len, in_features), then take the maximum
-            # over them -> (in_features,)
+            # (batch, seq_len, in_features) -> (batch * seq_len, in_features) -> (in_features,)
             x = inputs[0].detach().abs().reshape(-1, inputs[0].shape[-1]).amax(dim=0)
             stats[name] = torch.maximum(stats[name], x) if name in stats else x
         return hook
@@ -188,19 +190,22 @@ def select_gpt2_channels(model, fraction, mode, activation_stats=None, generator
     (same three modes as calibrate.select_channels: "activation", "weight", "random").
 
     param model            : a GPT2LMHeadModel holding the original FP32 weights
-    param fraction         : share of each matrix's input channels to keep in FP16
+    param fraction         : share of each matrix's input channels to keep in FP16; the number
+                             per matrix is calibrate.n_protected(in_features, fraction)
     param mode             : "activation"  largest max|activation| (needs activation_stats)
                              "weight"      largest L2 norm of the channel's weights
                              "random"      uniformly at random (uses `generator`)
-    param activation_stats : the dict returned by collect_gpt2_input_absmax()
+    param activation_stats : the dict returned by collect_gpt2_input_absmax(); read only in
+                             "activation" mode
     param generator        : a seeded CPU torch.Generator for "random" mode; it is advanced
-                             by every matrix in turn
+                             by every matrix in turn. None draws from the global torch RNG.
 
     returns {matrix name: sorted 1-D long tensor of input-channel indices}, the `protected`
     argument of fake_quantize_gpt2() and gpt2_storage_report(). The indices are columns of
-    the (out, in) view, i.e. ROWS of a stored Conv1D weight. "wpe" never has an entry. For
-    "wte" the channels are residual-stream dimensions; since the matrix is tied, the token
-    embeddings carry the same FP16 columns.
+    the (out, in) view, i.e. ROWS of a stored Conv1D weight. "wpe" never has an entry, and
+    the dict is empty when fraction <= 0. For "wte" the channels are residual-stream
+    dimensions; since the matrix is tied, the token embeddings carry the same FP16 columns.
+    raises ValueError for an unknown mode (checked only when fraction > 0).
     """
     selection = {}
     for name, _, weight, is_conv1d, module in _matrices(model):
@@ -236,14 +241,19 @@ def gpt2_storage_report(model, spec, protected=None):
 
     param model     : a GPT2LMHeadModel (only the shapes of its parameters are read)
     param spec      : the QuantSpec to price; QuantSpec("fp32") gives the FP32 size
-    param protected : optional {matrix name: indices} as returned by select_gpt2_channels()
+    param protected : optional {matrix name: indices} as returned by select_gpt2_channels().
+                      Its bytes are added whatever `spec` is, so it should only be passed
+                      together with an integer format (fake_quantize_gpt2() ignores it for
+                      FP16 and FP32).
 
-    returns a dict with four of the keys of convert.storage_report(), with the same meaning:
+    returns a dict with four of the keys of convert.storage_report():
         total_bytes        matrices in `spec` + protected columns + FP32 remainder
         fp32_bytes         the FP32 remainder (biases and LayerNorm parameters)
         quantized_weights  number of weights in the matrices, the tied matrix counted once
         bits_per_weight    (codes + scales + protected) bits per matrix weight
-    The codes / scales / protected breakdown of storage_report() is not returned.
+    Unlike in storage_report(), the matrices count as quantized weights, and not as
+    fp32_bytes, for every spec including "fp32". The codes / scales / protected breakdown of
+    storage_report() is not returned.
     """
     protected = protected or {}
     matrix_bytes, n_weights, seen = 0, 0, set()

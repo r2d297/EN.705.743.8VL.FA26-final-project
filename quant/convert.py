@@ -9,8 +9,8 @@ This module sits between the quantized layer classes (layers.py) and the experim
                               state_dict. It supplies the storage, compression and
                               bits-per-weight columns of the results and the static part of
                               evaluate.peak_inference_memory().
-    estimate_matrix_bytes()   the same count as a closed formula, for a matrix that is never
-                              packed (hf_gpt2.py, experiment E6).
+    estimate_matrix_bytes()   the codes and scales of one matrix as a closed formula, for a
+                              matrix that is never packed (hf_gpt2.py, experiment E6).
     linear_weight_names(),    the naming scheme shared with calibrate.py for the outlier-aware
     get_linear_weight()       variant (E4); plots.py uses it to load a single matrix.
 
@@ -56,8 +56,9 @@ def linear_weight_names(model):
         layers.{i}.fc1         (4D, D)           input = norm2 output
         layers.{i}.fc2         (D, 4D)           input = ReLU(fc1) output
         output                 (vocab_size, D)   input = final LayerNorm output
-    The second dimension is the number of input channels. Each name is also the attribute
-    path of the matrix inside the FP32 model, which is how get_linear_weight() resolves it.
+    The second dimension is the number of input channels. Each name is also an attribute path
+    inside the FP32 model (to the Parameter for W_qkv and W_o, to the CustomLinear module for
+    the others), which is how get_linear_weight() resolves it.
     """
     names = []
     for i in range(len(model.layers)):
@@ -68,8 +69,9 @@ def linear_weight_names(model):
 def get_linear_weight(model, name):
     """Fetch the FP32 weight tensor of an (unquantized) model by its linear_weight_names() key.
 
-    param model : an FP32 GPTModel. A quantized copy does not work here: QuantizedLinear keeps
-                  its matrix in `qweight` and has no `.weight` attribute.
+    param model : an FP32 GPTModel. A quantized copy is not supported: QuantizedLinear keeps
+                  its matrix in `qweight` and has no `.weight` attribute, and the W_qkv / W_o
+                  of a QuantizedMHA are dequantized values, not the original weights.
     param name  : dotted attribute path, e.g. "layers.0.mha.W_qkv" or "output"
 
     returns the (out_features, in_features) float32 Parameter itself, not a copy
@@ -131,9 +133,8 @@ def quantize_model(model, spec, components=COMPONENTS, protected=None, overrides
         chosen = overrides.get(component, spec)
         return None if chosen.precision == "fp32" else chosen
 
-    # Embedding tables: one row per token id / per position. They are quantized like any other
-    # matrix (a row is the "output channel"), but QuantizedEmbedding dequantizes only the rows
-    # that are looked up. They take no `protected` argument: nothing multiplies their columns.
+    # Embedding tables: quantized like any other matrix (a row, i.e. one token or position, is
+    # the "output channel"). They take no `protected` argument: nothing multiplies their columns.
     if spec_for("token_embedding"):
         qmodel.token_embedding = QuantizedEmbedding(qmodel.token_embedding, spec_for("token_embedding"))
     if spec_for("position_embedding"):
@@ -154,9 +155,9 @@ def quantize_model(model, spec, components=COMPONENTS, protected=None, overrides
             block.fc1 = QuantizedLinear(block.fc1, spec_for("mlp"), protected.get(f"layers.{i}.fc1"))
             block.fc2 = QuantizedLinear(block.fc2, spec_for("mlp"), protected.get(f"layers.{i}.fc2"))
 
-    # Output head (vocab_size, D): row t produces the logit of token t from the final residual
-    # stream vector. In our model it is a separate matrix from the token embedding (no weight
-    # tying), so the two are separate components; compare hf_gpt2.py, where GPT-2 ties them.
+    # Output head (vocab_size, D): row t produces the logit of token t from the final LayerNorm
+    # output. In our model it is a separate matrix from the token embedding (no weight tying),
+    # so the two are separate components; compare hf_gpt2.py, where GPT-2 ties them.
     if spec_for("output_head"):
         qmodel.output = QuantizedLinear(qmodel.output, spec_for("output_head"), protected.get("output"))
     return qmodel
@@ -180,19 +181,19 @@ def storage_report(model):
         codes_bytes       low-precision weight storage (INT8 / packed INT4 codes, FP16 values)
         scales_bytes      FP32 scale factors
         protected_bytes   FP16 protected columns and their int32 indices (E4)
-        fp32_bytes        everything left in FP32: biases, LayerNorm, unquantized matrices
+        fp32_bytes        every other tensor; in our models these are all FP32: biases,
+                          LayerNorm parameters and the matrices that were not quantized
         quantized_weights number of weights held in a QuantizedWeight (rows * cols of each,
-                          protected columns included)
+                          protected columns included); FP16 matrices count as well
         bits_per_weight   (codes + scales + protected) bits per quantized weight, i.e. the real
-                          cost of the chosen format including its overhead (32.0 for FP32)
+                          cost of the chosen format including its overhead. Defined as 32.0
+                          when the model contains no QuantizedWeight.
     The four *_bytes categories add up to total_bytes.
     """
     report = dict(total_bytes=0, codes_bytes=0, scales_bytes=0, protected_bytes=0, fp32_bytes=0,
                   quantized_weights=0)
     for key, tensor in model.state_dict().items():
-        # element_size() is the width of the dtype in bytes. Packed INT4 codes are uint8 with
-        # half as many elements per row, which is how 4 bits per weight shows up in this count.
-        nbytes = tensor.numel() * tensor.element_size()
+        nbytes = tensor.numel() * tensor.element_size()      # element_size(): bytes per value
         report["total_bytes"] += nbytes
         # e.g. "layers.0.fc1.qweight.codes" -> "codes"
         leaf = key.rsplit(".", 1)[-1]
@@ -206,6 +207,7 @@ def storage_report(model):
             report["fp32_bytes"] += nbytes
 
     for module in model.modules():
+        # matched by class name, so this module does not have to import QuantizedWeight
         if type(module).__name__ == "QuantizedWeight":
             # the logical number of weights, not the number of stored elements (a packed INT4
             # buffer has only half as many)
@@ -222,8 +224,8 @@ def storage_report(model):
 
 def estimate_matrix_bytes(rows, cols, spec):
     """Bytes a (rows, cols) weight matrix would occupy when stored with `spec`, including its
-    scales. Mirrors what QuantizedWeight actually allocates (the unit tests compare the two);
-    used for experiment E6, where GPT-2 is quantized in place and never packed.
+    scales. Equals what a QuantizedWeight without protected columns allocates (the unit tests
+    compare the two); used for experiment E6, where GPT-2 is quantized in place, never packed.
 
     param rows : number of output channels
     param cols : number of input channels

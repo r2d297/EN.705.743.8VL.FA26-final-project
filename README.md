@@ -14,16 +14,19 @@ sixth, optional one applies the same quantizer to the pretrained GPT-2.
 ## Quick start
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate        # Python 3.10 or newer
+python3.12 -m venv .venv && source .venv/bin/activate     # Python 3.12 (the pinned packages need it)
 pip install -r requirements.txt
 
-python -m pytest tests/test_quant.py -q   # 49 unit tests of the quantizer, a few seconds
+python -m pytest tests -q                 # 59 unit tests (quantizer and data handling), a few seconds
 python main.py --quick                    # end-to-end smoke test, a few minutes
 python main.py                            # the study: every table and figure of E1-E5
 ```
 
 `main.py` needs an internet connection the first time, to download the BookSum corpus from the
-Hugging Face Hub (cached afterwards). No account or token is required.
+Hugging Face Hub (cached afterwards). No account or token is required. The download is pinned
+to one snapshot of the dataset, and the rebuilt data are compared with the fingerprints in
+`tokenizer/checksums.json`; a warning is printed if they differ from the data our results were
+measured on.
 
 The trained FP32 models are included in `checkpoints/`, so `python main.py` does not train
 anything by default. Add `--retrain` to train the three models from scratch first.
@@ -52,8 +55,9 @@ two rows of the results.
   FP32 baseline of E1-E4. It is also the middle model of E5.
 - **Held-out text.** 1,400 non-overlapping 256-token windows spread evenly over the 17 test
   books: 358,400 predicted tokens. The same windows are used for every configuration.
-- **Checkpoint selection.** 800 windows from the 19 validation books, used only to pick each
-  model's checkpoint (lowest validation loss). The test books are never used for a decision.
+- **Decisions use validation data only.** 800 windows from the validation books pick each
+  model's checkpoint (lowest validation loss) and the component of the E3 follow-up. The test
+  windows are only ever scored.
 - **Calibration (E4).** 64 sequences of 256 tokens drawn from the training books.
 - **Seeds.** Fixed for training, the calibration subset, the random channel draws, sampling and
   the bootstrap.
@@ -66,9 +70,9 @@ two rows of the results.
 |---|---|---|---|
 | E1 | Precision sweep | FP32, FP16, INT8, INT4 with per-channel scales, on the baseline; adds memory, speed and text samples | H1, H2, H5 |
 | E2 | Scale granularity | one scale per tensor, per output channel, or per group of 128 / 64 / 32 weights, at INT8 and INT4 | H1, H3 |
-| E3 | Layer sensitivity | INT4 on one component at a time: token embedding, position embedding, W_qkv, W_o, MLP, output head; then a mixed-precision check (the most sensitive component in INT8, the rest INT4) | H4 |
+| E3 | Layer sensitivity | INT4 on one component at a time: token embedding, position embedding, W_qkv, W_o, MLP, output head, with per-channel scales and again with per-tensor scales; then a mixed-precision follow-up (the component that is most sensitive on the validation windows in INT8, the rest INT4) | H4 |
 | E4 | Outlier-aware INT4 | per-channel INT4 with 1% / 2% / 5% of each linear layer's input channels kept in FP16, chosen by calibration activation size, by weight norm, or at random (5 draws) | H3 |
-| E5 | Model size | the precision sweep on three models (0.9M, 4.2M, 12.3M parameters) trained with one recipe, each compared with its own FP32 version | H6 |
+| E5 | Model size | the precision sweep, plus INT4 with per-tensor scales, on three models (0.9M, 4.2M, 12.3M parameters) trained with one recipe, each compared with its own FP32 version | H6 |
 | E6 | Pretrained GPT-2 (optional) | E1 and E2 on GPT-2 small (124M) on WikiText-2, then INT4 on one component at a time and the outlier-aware variant; not part of the default run | exploratory |
 
 ## What the code produces
@@ -91,20 +95,22 @@ Everything lands in `results/`:
 | `figures/fig_architecture.png` | block diagram of the model and of the quantize / dequantize path |
 | `training/<size>_log.csv`, `<size>_summary.json` | training curve and recipe of each FP32 model |
 | `e4_activation_scores.pt` | per-channel calibration statistics of the baseline (E4) |
+| `e6_activation_scores.pt` | E6 only: the same statistics for GPT-2 |
 
 Columns of `results.csv`:
 
 | Column | Meaning |
 |---|---|
 | `experiment`, `model`, `config` | E1-E6; `small` / `medium` / `large` / `gpt2-small`; readable name of the format |
-| `precision`, `granularity`, `group_size` | `fp32` / `fp16` / `int8` / `int4`; `per_tensor` / `per_channel` / `group`; weights per scale |
+| `precision`, `granularity`, `group_size` | `fp32` / `fp16` / `int8` / `int4` (`mixed` for the E3 follow-up row); `per_tensor` / `per_channel` / `group`; weights per scale |
 | `components` | E3 / E6: the single component that was quantized (`mixed:<component>` for the mixed-precision row) |
-| `protect_mode`, `protect_fraction`, `seed` | E4: how the FP16 channels were chosen, what share, which random draw |
+| `protect_mode`, `protect_fraction`, `seed` | E4 and E6: how the FP16 channels were chosen (`none` for the unprotected E4 row), what share, which random draw |
 | `ppl`, `ppl_fp32` | held-out perplexity of this configuration and of its FP32 original |
 | `rel_ppl`, `rel_ppl_lo`, `rel_ppl_hi` | `ppl / ppl_fp32 - 1` and its 95% paired-bootstrap interval |
 | `top1_agreement`, `kl` | share of positions with the same argmax token as FP32; mean KL(FP32 ‖ quantized) in nats |
 | `storage_mb`, `compression` | bytes of the whole state dict (codes, scales, biases, LayerNorm) in MB (10^6 bytes); FP32 size divided by it |
-| `bits_per_weight`, `scales_mb`, `protected_mb` | storage cost per quantized weight including overhead; the overhead itself |
+| `quantized_weights` | number of weights stored in reduced precision (0 in an FP32 row) |
+| `bits_per_weight`, `scales_mb`, `protected_mb` | storage cost per quantized weight including overhead; the overhead itself (E1-E5) |
 | `peak_mem_mb`, `transient_mem_mb` | E1: peak allocated tensor memory while generating on CPU; the part that is not stored weights |
 | `tok_s_cpu`, `tok_s_gpu` | generation speed in tokens per second (CPU; and MPS or CUDA if present) |
 | `eval_tokens` | number of predicted tokens the row was scored on |
@@ -151,8 +157,10 @@ gpt/                the FP32 model from the assignments
   linear.py, embedding.py, mha.py, gpt.py     Assignments 1-4 (CustomLinear, CustomEmbedding, CustomMHA, GPTModel)
   tokenizer.py, tokenizer_trainer.py          Assignment 2 BPE tokenizer
   sampler.py                                  Assignment 7 sampler
-tests/test_quant.py 49 unit tests of quant/ (invariants, layers, storage accounting, GPT-2 path)
-tokenizer/          vocab.txt and merges.json (vocabulary 2,000, trained on the BookSum training books)
+tests/test_quant.py 53 unit tests of quant/ (invariants, layers, calibration, storage accounting, GPT-2 path)
+tests/test_data.py  6 unit tests of data.py (duplicate removal, non-overlapping windows, evaluation subset)
+tokenizer/          vocab.txt and merges.json (vocabulary 2,000, trained on the BookSum training books);
+                    checksums.json (fingerprints of the packed data and of the tokenizer)
 checkpoints/        gpt_small.pt, gpt_medium.pt, gpt_large.pt (FP32, lowest validation loss)
 results/            outputs of the full run (see above)
 ```
@@ -165,10 +173,16 @@ code a place to hook. Neither changes the computation.
 ## Data and models
 
 - **BookSum** (`ubaada/booksum-complete-cleaned`, config `books`): 151 training, 19 validation
-  and 17 test books, split by book, so no chapter of a test book is seen in training. Text is
-  cleaned as in Assignment 2 (newlines to spaces, whitespace collapsed) and tokenized with our
-  Assignment 2 BPE tokenizer, trained on the training books only. That gives 22.6M training
-  tokens.
+  and 17 test books, split by book. Text is cleaned as in Assignment 2 (newlines to spaces,
+  whitespace collapsed) and tokenized with our Assignment 2 BPE tokenizer, trained on the
+  training books only. That gives 22.6M training tokens.
+- **Duplicated books are removed.** A split by book does not rule out the same work under two
+  ids. `data.py` compares the long sentences of every held-out book with the other splits and
+  drops a book that shares more than 10% of them. Two validation books are dropped: *Timon of
+  Athens* (97% of its sentences are in a training book) and *Antony and Cleopatra* (24% are in
+  a test book, another edition of the play). That leaves 17 validation books. No test book
+  shares text with the training books (at most 0.8% of its sentences), so the test set is the
+  full set of 17 books.
 - **Models**: `GPTModel` with 8 heads, context 256, vocabulary 2,000. small = 2 layers,
   d_model 128 (0.94M parameters); medium = 4 layers, d_model 256 (4.25M); large = 6 layers,
   d_model 384 (12.27M).

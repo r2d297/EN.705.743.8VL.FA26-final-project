@@ -42,8 +42,8 @@ def collect_input_absmax(model, batches):
     before its forward runs. The hooks are removed again before the function returns, also
     when a forward pass fails.
 
-    param model   : an FP32 GPTModel (already on its device, in eval mode). The function
-                    calls model.eval() itself and leaves the model in eval mode.
+    param model   : an FP32 GPTModel, already on its device. It is switched to eval mode and
+                    left in eval mode.
     param batches : iterable of long tensors (batch, seq_len) of token ids, on the device of
                     the model, with seq_len <= model.max_seq_len. At least one batch is
                     needed: without any, no statistic exists and the function raises KeyError.
@@ -66,7 +66,6 @@ def collect_input_absmax(model, batches):
             # (batch, seq_len, in_features) -> (batch * seq_len, in_features), and the maximum
             # over dim 0 leaves one value per input channel -> (in_features,)
             x = inputs[0].detach().abs().reshape(-1, inputs[0].shape[-1]).amax(dim=0)
-            # element-wise maximum with what earlier batches produced
             stats[name] = torch.maximum(stats[name], x) if name in stats else x
         return hook
 
@@ -104,13 +103,16 @@ def n_protected(in_features, fraction):
     gives 0.
 
     param in_features : number of input channels (columns) of the weight matrix
-    param fraction    : share of them to protect, e.g. 0.01 for 1 %
+    param fraction    : share of them to protect, e.g. 0.01 for 1 %; a value above 1 raises
+                        ValueError
 
     returns an int. The floor of 1 guarantees that a narrow matrix still gets a protected
     channel at a small fraction. Rounding is Python's round(), which sends exact ties to the
     even integer. The count depends on the width of the matrix, so at one fraction fc2
     (4 * d_model input channels) protects more columns than the other matrices.
     """
+    if fraction > 1:
+        raise ValueError(f"fraction is a share of the input channels and cannot exceed 1, got {fraction}")
     return 0 if fraction <= 0 else max(1, round(fraction * in_features))
 
 
@@ -124,7 +126,7 @@ def select_channels(model, fraction, mode, activation_stats=None, generator=None
     param fraction         : share of each matrix's input channels to keep in FP16 (e.g. 0.01)
     param mode             : "activation"  largest max|activation| (needs activation_stats)
                              "weight"      largest column L2 norm of the weight matrix
-                             "random"      uniformly at random (needs a torch.Generator)
+                             "random"      uniformly at random (reproducible with `generator`)
     param activation_stats : the dict returned by collect_input_absmax(); read only in
                              "activation" mode
     param generator        : a seeded CPU torch.Generator; read only in "random" mode. It is

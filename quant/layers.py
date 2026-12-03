@@ -5,16 +5,16 @@
     CustomMHA       -> QuantizedMHA         (attention weights W_qkv and W_o)
 
 Each one keeps its weight matrix in a QuantizedWeight, which holds the low-precision storage
-(INT8 codes, packed INT4 codes or FP16 values, plus FP32 scales) and converts it back to FP32
-inside forward. All arithmetic and all activations stay in FP32, so compared with the FP32
-model the ONLY thing that changes is the rounding error in the weights. Biases and LayerNorm
-parameters are left in FP32.
+(INT8 codes or packed INT4 codes with FP32 scales, or FP16 values) and converts it back to
+FP32 inside forward. All arithmetic and all activations stay in FP32, so compared with the
+FP32 model the ONLY thing that changes is the rounding error in the weights. Biases and
+LayerNorm parameters are left in FP32.
 
 Why only the weight matrices are quantized:
   * Activations. Keeping them in FP32 isolates the effect under study: every difference
     between a quantized model and its FP32 original (perplexity, top-1 agreement, KL) comes
-    from w_hat - w and from nothing else. Integer activations would also need activation
-    ranges measured on data, while weight ranges are read off the weights themselves.
+    from w_hat - w. Integer activations would also need activation ranges measured on data,
+    while weight ranges are read off the weights themselves.
   * Biases. A bias is a vector with one value per output channel, next to a matrix with
     input_size values per output channel, so quantizing it would save almost no storage.
   * LayerNorm. Its gain and shift are two vectors of d_model values; convert.quantize_model()
@@ -23,7 +23,8 @@ Why only the weight matrices are quantized:
 What this design does and does not give. A quantized model stores less: its state_dict
 contains the low-precision buffers instead of FP32 matrices, which is what
 convert.storage_report() counts. It does not compute less: every forward pass first rebuilds
-an FP32 matrix (code * scale) and then runs the same FP32 matrix products as before.
+the FP32 values (code * scale; for an embedding only the rows that are looked up) and then
+runs the same FP32 arithmetic as before.
 
 How the classes are used: convert.quantize_model() copies a trained GPTModel and swaps these
 modules in for the selected components (experiments E1-E5). quant/hf_gpt2.py uses
@@ -45,13 +46,13 @@ class QuantSpec:
 
     precision   : "fp32" (leave untouched), "fp16", "int8" or "int4"
     granularity : "per_tensor", "per_channel" or "group"   (ignored for fp32 / fp16)
-    group_size  : weights per scale when granularity == "group"
+    group_size  : weights per scale when granularity == "group" (ignored otherwise)
 
-    The dataclass is frozen: a spec is an immutable value that compares by its three fields,
-    which experiments.py relies on (`spec in PRECISION_SWEEP`) and which lets one spec object
-    be shared by every layer of a model. An unknown precision or granularity, or granularity
-    "group" without a group_size, raises ValueError as soon as the spec is created, before
-    any model is touched.
+    A spec compares by its three fields, which experiments.py relies on
+    (`spec in PRECISION_SWEEP`), and the dataclass is frozen, so one spec object can safely be
+    shared by every layer of a model. ValueError is raised as soon as a spec is created,
+    before any model is touched, for an unknown precision and, for the integer precisions,
+    for an unknown granularity or granularity "group" without a group_size of at least 1.
     """
     precision: str = "int8"
     granularity: str = "per_channel"
@@ -66,8 +67,7 @@ class QuantSpec:
         if self.is_integer:
             if self.granularity not in quantizer.GRANULARITIES:
                 raise ValueError(f"unknown granularity {self.granularity!r}")
-            # None, 0 and negative sizes are all rejected here, when the spec is created, and
-            # not later inside the quantizer
+            # None, 0 and negative sizes are all rejected
             if self.granularity == "group" and (self.group_size is None or self.group_size < 1):
                 raise ValueError("granularity='group' needs a group_size of at least 1")
 
@@ -106,7 +106,7 @@ class QuantizedWeight(torch.nn.Module):
         data              float16 (rows, cols)             FP16 only
         codes             int8  (rows, cols)               INT8
                           uint8 (rows, ceil(cols/2))       INT4, two codes per byte
-        scales            float32, see quantizer.compute_scales
+        scales            float32, see quantizer.compute_scales     INT8 and INT4
         protected_idx     int32 (k,)                       optional, experiment E4
         protected_values  float16 (rows, k)                optional, experiment E4
 
@@ -117,9 +117,9 @@ class QuantizedWeight(torch.nn.Module):
 
     "Protected" columns are input channels whose weights are kept in FP16 instead of being
     quantized (the outlier-aware variant). dequantize() writes them back over the dequantized
-    matrix, so those columns carry FP16 rounding error only. The code matrix keeps its full
-    (rows, cols) shape, with code 0 in the protected columns, so the FP16 copy and the index
-    list are stored in addition to the codes.
+    matrix, so those columns carry FP16 rounding error only. The codes still cover all `cols`
+    columns, with code 0 in the protected ones, so the FP16 copy and the index list are
+    stored in addition to the codes.
 
     The original FP32 matrix is not kept. dequantize() rebuilds an FP32 approximation on
     every call and returns it as a temporary tensor; nothing caches it.
@@ -132,14 +132,15 @@ class QuantizedWeight(torch.nn.Module):
         param spec           : a QuantSpec with precision "fp16", "int8" or "int4". "fp32"
                                raises ValueError: such a matrix needs no wrapper.
         param protected_cols : optional sequence or 1-D tensor of column indices to keep in
-                               FP16 (integer precisions only). None or empty means none.
+                               FP16. None or empty means none. Integer precisions only: a
+                               non-empty selection with an "fp16" spec raises ValueError.
         """
         super().__init__()
         if spec.precision == "fp32":
             raise ValueError("fp32 weights are not wrapped in a QuantizedWeight")
         weight = weight.detach().to(torch.float32)
-        # spec, rows and cols are plain attributes (not buffers): they are needed to decode
-        # the buffers, e.g. cols to unpack an INT4 row whose packed width is ceil(cols / 2)
+        # spec, rows and cols are plain attributes, not part of the state_dict. They are
+        # needed to decode the buffers, e.g. cols to unpack an INT4 row of ceil(cols / 2) bytes.
         self.spec = spec
         self.rows, self.cols = weight.shape
         has_protected = protected_cols is not None and len(protected_cols) > 0
@@ -184,9 +185,9 @@ class QuantizedWeight(torch.nn.Module):
                      rows are converted and the result has shape rows.shape + (cols,). This
                      is what an embedding lookup needs: it never touches the rest of the table.
 
-        returns a new float32 tensor of shape (rows, cols) when `rows` is None. For the
-        integer formats it is code * scale with the protected columns (if any) overwritten by
-        their FP16 values; for FP16 it is the stored values cast back to float32.
+        returns a new float32 tensor, of shape (self.rows, self.cols) when `rows` is None.
+        For the integer formats it is code * scale with the protected columns (if any)
+        overwritten by their FP16 values; for FP16 it is the stored values cast to float32.
 
         Raises NotImplementedError for a row lookup on a matrix with protected columns. The
         combination does not occur: embedding tables are never given protected columns.
@@ -196,12 +197,13 @@ class QuantizedWeight(torch.nn.Module):
             return data.to(torch.float32)
 
         # Indexing with `rows` gathers along the first dimension:
-        # (rows, width) -> rows.shape + (width,), where width is cols or ceil(cols / 2).
+        # (self.rows, width) -> rows.shape + (width,), where width is cols or ceil(cols / 2).
         codes = self.codes if rows is None else self.codes[rows]
         scales = self.scales
-        # Each gathered row needs its own scale(s): (rows, 1) -> rows.shape + (1,) or
-        # (rows, n_groups) -> rows.shape + (n_groups,).
-        if rows is not None and scales.shape[0] > 1:      # per-tensor has a single shared scale
+        # Each gathered row needs its own scale(s): (self.rows, 1) -> rows.shape + (1,) or
+        # (self.rows, n_groups) -> rows.shape + (n_groups,). A scale tensor with a single row
+        # (per-tensor, or a one-row matrix) is shared and broadcasts as it is.
+        if rows is not None and scales.shape[0] > 1:
             scales = scales[rows]
         if self.spec.bits == 4:
             # unpack after gathering, so only the rows that were looked up are expanded:
@@ -243,8 +245,8 @@ class QuantizedLinear(torch.nn.Module):
         """
         super().__init__()
         self.qweight = QuantizedWeight(linear.weight, spec, protected_cols)
-        # The bias is copied unchanged: output_size values against output_size * input_size
-        # in the weight. It is frozen because post-training quantization trains nothing.
+        # The bias is copied unchanged (see the module docstring) and frozen, because
+        # post-training quantization trains nothing.
         self.bias = torch.nn.Parameter(linear.bias.detach().clone(), requires_grad=False)  # FP32
 
     def forward(self, x):
@@ -288,9 +290,9 @@ class QuantizedMHA(CustomMHA):
     """Replacement for CustomMHA with W_qkv and/or W_o stored in reduced precision.
 
     The attention computation itself is inherited unchanged from CustomMHA.forward. That code
-    reads `self.W_qkv` and `self.W_o`; here those two names are properties that return the
-    dequantized FP32 matrix (or an unchanged FP32 copy of the matrix when it was not selected
-    for quantization, as in the layer-sensitivity experiment E3).
+    reads `self.W_qkv` and `self.W_o`; here those two names are read-only properties that
+    return the dequantized FP32 matrix (or an unchanged FP32 copy of the matrix when it was
+    not selected for quantization, as in the layer-sensitivity experiment E3).
 
     Shapes: W_qkv is (3 * d_model, d_model) and W_o is (d_model, d_model), both stored as
     (output channels, input channels). Rows [0, D) of W_qkv produce the queries, [D, 2D) the
@@ -310,7 +312,8 @@ class QuantizedMHA(CustomMHA):
                               ignored when W_qkv stays in FP32
         param protected_o   : the same for W_o
         """
-        # CustomMHA.__init__ would allocate fresh FP32 parameters, so set the module up by hand.
+        # CustomMHA.__init__ would allocate fresh FP32 parameters under the names W_qkv and
+        # W_o, which are properties here, so the module is set up by hand.
         torch.nn.Module.__init__(self)
         self.d_model, self.n_heads, self.d_head = mha.d_model, mha.n_heads, mha.d_head
         # the inherited forward passes the head outputs through self.pre_o, so it must exist

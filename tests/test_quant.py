@@ -21,6 +21,7 @@ untrained GPT-2 built from a config, so the suite needs neither the dataset nor 
 checkpoints.
 """
 
+import copy
 import math
 import os
 import sys
@@ -37,6 +38,7 @@ from quant import (COMPONENTS, QuantSpec, estimate_matrix_bytes, QuantizedEmbedd
                    QuantizedWeight, linear_weight_names, quantize_model, storage_report)
 from quant import quantizer
 from quant.calibrate import collect_input_absmax, n_protected, select_channels
+from quant.convert import get_linear_weight
 
 # The integer formats that the parametrized tests run over: both bit widths with each of the
 # three scale granularities. The granularity decides which weights share one scale, so each one
@@ -46,7 +48,7 @@ from quant.calibrate import collect_input_absmax, n_protected, select_channels
 SPECS = [
     QuantSpec("int8", "per_tensor"), QuantSpec("int8", "per_channel"), QuantSpec("int8", "group", 32),
     QuantSpec("int4", "per_tensor"), QuantSpec("int4", "per_channel"), QuantSpec("int4", "group", 32),
-    QuantSpec("int4", "group", 48),   # group size that does not divide the row length
+    QuantSpec("int4", "group", 48),   # a second size: 80 = 48 + 32; 33 columns form one group
 ]
 
 
@@ -63,9 +65,9 @@ def tiny_model(seed=0):
     """
     torch.manual_seed(seed)
     model = GPTModel(d_model=64, n_heads=4, layers=2, vocab_size=100, max_seq_len=32).eval()
-    # give the biases and LayerNorms non-trivial values, as a trained model would have
-    # (freshly constructed, every bias is 0 and every LayerNorm weight is 1, so a conversion
-    # that lost or reset these 1-D parameters could not be detected by comparing outputs)
+    # Give the biases and LayerNorms non-trivial values, as a trained model would have. Freshly
+    # constructed, every bias is 0 and every LayerNorm weight is 1, so a conversion that reset
+    # these 1-D parameters could not be detected by comparing outputs.
     with torch.no_grad():
         for name, p in model.named_parameters():
             if p.dim() == 1:
@@ -74,7 +76,8 @@ def tiny_model(seed=0):
 
 
 # ---------------------------------------------------------------- quantizer math
-# Pure functions of quant/quantizer.py on (rows, cols) matrices, rows being output channels.
+# Pure functions of quant/quantizer.py on (rows, cols) matrices, rows being output channels,
+# and the group-size validation of QuantSpec (quant/layers.py).
 
 def test_hand_worked_example():
     """The definition of the scheme on five weights that can be checked by hand.
@@ -89,7 +92,6 @@ def test_hand_worked_example():
     The weight with the largest magnitude lands on the last code, -qmax. -2.5 is a tie, which
     torch.round resolves to the even integer -2. Every |w_hat - w| is at most scale / 2 = 0.1.
     """
-    # absmax = 1.4, qmax = 7 -> scale = 0.2; codes = round(w / 0.2)
     w = torch.tensor([[-1.4, -0.5, 0.09, 0.31, 1.0]])
     codes, scales = quantizer.quantize(w, bits=4, granularity="per_tensor")
     assert scales.item() == pytest.approx(0.2)
@@ -108,11 +110,15 @@ def test_rounding_error_is_at_most_half_a_step(spec):
     quantize() cuts nothing off and only the rounding to a multiple of the scale is left. It is
     checked for every format because each granularity attaches scales to different weights; a
     scale applied to the wrong row or group would break the bound.
+
+    The second half of the test checks that no scale is larger than it has to be: among the
+    weights that share a scale, the one with the largest magnitude must carry the outermost
+    code +-qmax.
     """
     torch.manual_seed(0)
     # (24, 80); each row is multiplied by its own factor in [0, 3), so the rows have different
     # absmax and the per-channel and group-wise scales really differ from the per-tensor one
-    w = torch.randn(24, 80) * torch.rand(24, 1) * 3          # rows with different ranges
+    w = torch.randn(24, 80) * torch.rand(24, 1) * 3
     codes, scales = quantizer.quantize(w, spec.bits, spec.granularity, spec.group_size)
     qmax = quantizer.QMAX[spec.bits]
     # before any INT4 packing, codes are int8 in the symmetric range [-qmax, qmax]
@@ -122,11 +128,10 @@ def test_rounding_error_is_at_most_half_a_step(spec):
     err = (quantizer.dequantize(codes, scales, spec.group_size) - w).abs()
     # 1e-6 absorbs the FP32 round-off of the division w / scale and the product code * scale
     assert torch.all(err <= step / 2 + 1e-6)
-    # The scale is absmax / qmax, so in EVERY group of weights that share a scale the weight
-    # with the largest magnitude gets the code +-qmax and the code range is used in full. A
-    # weight sits at the absmax of its group when |w| equals step * qmax (up to round-off).
-    # There must be at least one such weight per scale, and each must carry the code +-qmax;
-    # a scale that was too large would leave no weight at step * qmax and fail the count.
+    # A weight sits at the absmax of the weights sharing its scale when |w| equals step * qmax
+    # (up to round-off), and each such weight must carry the code +-qmax. A scale that was too
+    # large would leave its weights without one, and the total would fall below the number of
+    # scales (random weights have no ties in another group that could make up for it).
     at_absmax = w.abs() >= step * qmax * (1 - 1e-6)
     assert at_absmax.sum() >= scales.numel()
     assert torch.all(codes.abs()[at_absmax] == qmax)
@@ -198,9 +203,9 @@ def test_finer_granularity_never_increases_error():
     When fewer weights share a scale, the absmax over them can only stay equal or shrink (a
     group is part of a row, a row is part of the matrix), and with it the scale and the
     half-step bound on the rounding error. That part holds for every matrix and is asserted
-    weight by weight. The bound says nothing about a single weight, so the mean squared error
-    is not ordered for every possible matrix; the test uses one where the effect is
-    unambiguous and also asserts a strict decrease of the MSE.
+    weight by weight. A smaller bound does not force a smaller actual error on each weight, so
+    the mean squared error is not ordered for every possible matrix; the test uses one where
+    the effect is unambiguous and also asserts a strict decrease of the MSE.
     """
     torch.manual_seed(0)
     # (32, 128); row i is scaled by a factor between 0.01 and 1 (log-spaced), so the rows span
@@ -237,10 +242,10 @@ def test_quantized_weight_matches_fake_quantize(spec):
     qw = QuantizedWeight(w, spec)
     expected = quantizer.fake_quantize(w, spec.bits, spec.granularity, spec.group_size)
     assert torch.equal(qw.dequantize(), expected)
-    # an embedding-style row lookup gives the same rows as dequantizing everything
-    # (indices of shape (2, 3) with a repeated row, like token ids in a batch; the result is
+    # An embedding-style row lookup gives the same rows as dequantizing everything. The indices
+    # have shape (2, 3) with a repeated row, like token ids in a batch; the result is
     # (2, 3, 96). Per-channel and group-wise scales have to be gathered with the same indices,
-    # while the single per-tensor scale is shared, so all three granularities matter here.)
+    # while the single per-tensor scale is shared, so all three granularities matter here.
     rows = torch.tensor([[3, 3, 0], [19, 7, 1]])
     assert torch.equal(qw.dequantize(rows=rows), expected[rows])
 
@@ -295,10 +300,9 @@ def test_quantized_mha_reuses_the_fp32_attention_code():
     torch.manual_seed(3)
     mha = CustomMHA(32, 4)
     x = torch.randn(2, 6, 32)                       # (batch, sequence, d_model)
-    # leaving both matrices in FP32 must reproduce the original module exactly
-    assert torch.equal(QuantizedMHA(mha)(x), mha(x))
-    # quantizing must equal running the original code with fake-quantized weights
-    # (`ref` is a second FP32 CustomMHA whose parameters are overwritten with those weights)
+    assert torch.equal(QuantizedMHA(mha)(x), mha(x))            # both matrices left in FP32
+    # `ref` is a second FP32 CustomMHA whose parameters are overwritten with the fake-quantized
+    # weights of `mha`
     spec = QuantSpec("int8", "per_channel")
     ref = CustomMHA(32, 4)
     with torch.no_grad():
@@ -329,10 +333,10 @@ def test_protected_columns_are_kept_in_fp16_and_excluded_from_the_scale():
     prot = QuantizedWeight(w, spec, protected_cols=torch.tensor([5, 17]))
     w_hat = prot.dequantize()
     assert torch.equal(w_hat[:, [5, 17]], w[:, [5, 17]].half().float())
-    # the outlier no longer stretches the scale of the rows where it was the largest weight
-    # (per-channel scales have shape (10, 1). A scale drops strictly only in a row whose largest
+    # The outlier no longer stretches the scale of the rows where it was the largest weight.
+    # Per-channel scales have shape (10, 1). A scale drops strictly only in a row whose largest
     # weight sat in a protected column; the threshold of 8 rows out of 10 leaves room for rows
-    # whose entry in column 5 happened to be small even after the factor of 50.)
+    # whose entry in column 5 happened to be small even after the factor of 50.
     assert torch.all(prot.scales <= plain.scales) and (prot.scales < plain.scales).sum() >= 8
     # worst-case error over the 38 columns that are still INT4, with and without protection
     others = [c for c in range(40) if c not in (5, 17)]
@@ -341,8 +345,9 @@ def test_protected_columns_are_kept_in_fp16_and_excluded_from_the_scale():
 
 # ---------------------------------------------------------------- whole model
 # quant/convert.py (quantize_model, storage accounting), then the calibration code of E4, the
-# Apple MPS backend and the GPT-2 path of E6. All of them start from tiny_model() or from a
-# tiny GPT-2 and compare logits, module types or byte counts.
+# Apple MPS backend and the GPT-2 path of E6. Except for the byte estimate, which prices
+# single matrices, they start from tiny_model() or from a tiny GPT-2 and compare logits,
+# module types, weights or byte counts.
 
 def test_fp32_spec_and_empty_components_leave_the_model_unchanged():
     """Asking for FP32, or selecting no component, gives bit-identical logits.
@@ -370,8 +375,8 @@ def test_quantize_model_replaces_every_weight_matrix_and_keeps_the_original():
     before = {k: v.clone() for k, v in model.state_dict().items()}
     qmodel = quantize_model(model, QuantSpec("int4", "per_channel"))
     assert all(torch.equal(v, before[k]) for k, v in model.state_dict().items())
-    # no 2-D FP32 tensor (weight matrix) is left; only 1-D biases / LayerNorm parameters
-    # (the scales are FP32 and 2-D by design, which is why they are exempt from the check)
+    # no 2-D FP32 tensor (weight matrix) is left, only 1-D biases / LayerNorm parameters; the
+    # scales are FP32 and 2-D by design, which is why they are exempt from the check
     for key, tensor in qmodel.state_dict().items():
         if tensor.dtype == torch.float32 and not key.endswith("scales"):
             assert tensor.dim() == 1, key
@@ -443,10 +448,10 @@ def test_mixed_precision_overrides():
 def test_storage_report_matches_hand_count():
     """storage_report() equals a byte count derived by hand from the architecture.
 
-    The storage columns of E1-E5 (storage_mb, compression, bits_per_weight, scales_mb) are
-    computed from storage_report(), which reads the state_dict. This test derives the same
-    numbers independently for the tiny model, with d = d_model, v = vocabulary size and
-    s = context length:
+    The storage columns of E1-E5 (storage_mb, compression, bits_per_weight, scales_mb,
+    protected_mb, quantized_weights) are computed from storage_report(), which reads the
+    state_dict. This test derives the same numbers independently for the tiny model, with
+    d = d_model, v = vocabulary size and s = context length:
 
         matrices   token table (v, d), position table (s, d); in every block W_qkv (3d, d),
                    W_o (d, d), fc1 (4d, d), fc2 (d, 4d); output head (v, d)
@@ -459,8 +464,8 @@ def test_storage_report_matches_hand_count():
     d, v, s, layers = 64, 100, 32, 2
     # number of weights in all matrices, in the order listed in the docstring
     matrix_weights = v * d + s * d + layers * (3 * d * d + d * d + 4 * d * d + 4 * d * d) + v * d
-    # number of rows over all matrices, which is the number of per-channel scales
-    rows = v + s + layers * (3 * d + d + 4 * d + d) + v          # one scale per output channel
+    # number of rows (output channels) over all matrices = number of per-channel scales
+    rows = v + s + layers * (3 * d + d + 4 * d + d) + v
     vectors = layers * (2 * d + 2 * d + 4 * d + d) + 2 * d + v     # LayerNorms and biases
 
     # FP32: 4 bytes for every number; with nothing quantized bits_per_weight is defined as 32
@@ -475,10 +480,10 @@ def test_storage_report_matches_hand_count():
     # INT4: exactly half a byte per weight here, because every matrix has an even number of
     # columns (64 or 256); a row of odd length would be padded up to a whole byte
     int4 = storage_report(quantize_model(model, QuantSpec("int4", "per_channel")))
-    assert int4["codes_bytes"] == matrix_weights // 2            # two codes per byte
+    assert int4["codes_bytes"] == matrix_weights // 2
 
     # group-32: one 4-byte scale for every 32 weights (32 divides both column counts), which
-    # raises the real cost of an INT4 weight from 4 to 5 bits
+    # raises the cost of an INT4 weight from 4 to 5 bits
     grp = storage_report(quantize_model(model, QuantSpec("int4", "group", 32)))
     assert grp["scales_bytes"] == 4 * matrix_weights // 32
     assert grp["bits_per_weight"] == pytest.approx(5.0)          # 4 bits + 32-bit scale / 32
@@ -511,7 +516,9 @@ def test_calibration_statistics_and_channel_selection():
     e4_outlier_aware() in experiments.py makes the same three calls: collect_input_absmax()
     records the largest |activation| of every input channel of every linear matrix,
     select_channels() turns those statistics (or a control criterion) into column indices,
-    and quantize_model(protected=...) stores the chosen columns in FP16.
+    and quantize_model(protected=...) stores the chosen columns in FP16. The statistics of
+    one matrix are also recomputed independently, from activations captured with a hook of
+    the test's own.
     """
     model = tiny_model()
     batches = [torch.randint(100, (4, 32)) for _ in range(2)]    # token ids, (batch, sequence)
@@ -523,9 +530,8 @@ def test_calibration_statistics_and_channel_selection():
     # (64) and the output head the final LayerNorm output (64)
     assert stats["layers.0.fc1"].shape == (64,) and stats["layers.0.fc2"].shape == (256,)
     assert stats["layers.1.mha.W_o"].shape == (64,) and stats["output"].shape == (64,)
-    # hooks are removed afterwards
-    # (the experiments go on using the same model object; a hook left behind would keep
-    # running on every later forward pass)
+    # hooks are removed afterwards: the experiments go on using the same model object, and a
+    # hook left behind would keep running on every later forward pass
     assert all(len(m._forward_pre_hooks) == 0 for m in model.modules())
     # The values themselves, recomputed independently for one matrix: capture what fc1 of the
     # first block receives on the same batches and reduce it by hand. collect_input_absmax()
@@ -563,6 +569,110 @@ def test_calibration_statistics_and_channel_selection():
     assert torch.isfinite(protected_model(x)).all()
 
 
+def _stored_weight(qmodel, name):
+    """The QuantizedWeight that holds linear matrix `name` inside a quantized model.
+
+    param qmodel : a model returned by quantize_model()
+    param name   : a name from linear_weight_names(), e.g. "layers.0.mha.W_o" or "output"
+    """
+    if name == "output":
+        return qmodel.output.qweight
+    block = qmodel.layers[int(name.split(".")[1])]
+    leaf = name.rsplit(".", 1)[-1]
+    if "mha" in name:
+        return {"W_qkv": block.mha._qkv, "W_o": block.mha._o}[leaf]
+    return getattr(block, leaf).qweight
+
+
+def test_every_statistic_is_the_input_of_its_matrix():
+    """Each calibration statistic is measured at the input of the matrix it is stored under.
+
+    E4 protects the input channels with the largest activations, so the statistic of a matrix
+    must come from the tensor that matrix actually multiplies. Two hook points of the same
+    width (for example the inputs of W_qkv and of W_o) would not raise any error if they were
+    swapped; the experiment would simply protect the wrong columns. Here every statistic is
+    recomputed from the output of the module that produces the input: norm1 for W_qkv, pre_o
+    for W_o, norm2 for fc1, the activation for fc2 and the final LayerNorm for the head.
+    """
+    model = tiny_model()
+    batches = [torch.randint(100, (4, 32)) for _ in range(2)]    # token ids, (batch, sequence)
+    stats = collect_input_absmax(model, batches)
+    seen = {}                                                    # name -> outputs, one per batch
+
+    def record(name):
+        return lambda module, args, output: seen.setdefault(name, []).append(output.detach())
+
+    handles = []
+    for i, block in enumerate(model.layers):
+        handles += [block.norm1.register_forward_hook(record(f"layers.{i}.mha.W_qkv")),
+                    block.mha.pre_o.register_forward_hook(record(f"layers.{i}.mha.W_o")),
+                    block.norm2.register_forward_hook(record(f"layers.{i}.fc1")),
+                    block.act.register_forward_hook(record(f"layers.{i}.fc2")),
+                    block.mha.register_forward_hook(record(f"attention_output.{i}"))]
+    handles.append(model.norm.register_forward_hook(record("output")))
+    with torch.no_grad():
+        for batch in batches:
+            model(batch)
+    for handle in handles:
+        handle.remove()
+    for name in linear_weight_names(model):
+        # max of |x| over batch and sequence, then over the batches: one value per channel
+        expected = torch.stack([x.abs().flatten(0, -2).amax(0) for x in seen[name]]).amax(0)
+        assert torch.equal(stats[name], expected), name
+    # pre_o really carries the input of W_o: projecting it with W_o gives the attention output
+    for i, block in enumerate(model.layers):
+        for before, after in zip(seen[f"layers.{i}.mha.W_o"], seen[f"attention_output.{i}"]):
+            assert torch.allclose(before @ block.mha.W_o.T, after, atol=1e-6)
+    # two matrices of the same width must not share one statistic
+    assert not torch.equal(stats["layers.0.mha.W_qkv"], stats["layers.0.mha.W_o"])
+
+
+@pytest.mark.parametrize("mode", ["activation", "weight", "random"])
+def test_protected_selection_reaches_the_right_matrix_and_is_counted(mode):
+    """The channels selected for a matrix are the ones stored in FP16 for that matrix (E4).
+
+    select_channels() returns one index tensor per linear matrix and quantize_model() has to
+    hand each tensor to the right QuantizedWeight; a mix-up between two matrices of the same
+    width would go unnoticed otherwise. For all three selection modes the test checks, matrix
+    by matrix, that the stored indices are the selected ones, that those columns come back
+    with FP16 precision, and that the storage report grows by exactly the bytes of the
+    protected columns. It also pins down what "weight" and "random" select.
+    """
+    model = tiny_model()
+    stats = collect_input_absmax(model, [torch.randint(100, (4, 32))])
+    selection = select_channels(model, 0.05, mode, stats, torch.Generator().manual_seed(0))
+    assert list(selection) == linear_weight_names(model)
+    if mode == "weight":
+        # the control criterion: the columns with the largest sum of squared weights
+        for name, index in selection.items():
+            weight = get_linear_weight(model, name).detach()
+            top = torch.topk((weight ** 2).sum(0), len(index)).indices.sort().values
+            assert torch.equal(index, top), name
+    if mode == "random":
+        # a draw is a function of the generator seed: repeatable, and different for another seed
+        again = select_channels(model, 0.05, mode, stats, torch.Generator().manual_seed(0))
+        other = select_channels(model, 0.05, mode, stats, torch.Generator().manual_seed(1))
+        assert all(torch.equal(selection[name], again[name]) for name in selection)
+        assert any(not torch.equal(selection[name], other[name]) for name in selection)
+
+    spec = QuantSpec("int4", "per_channel")
+    qmodel, plain = quantize_model(model, spec, protected=selection), quantize_model(model, spec)
+    expected_bytes = 0
+    for name, index in selection.items():
+        weight = get_linear_weight(model, name).detach()         # (out_features, in_features)
+        stored = _stored_weight(qmodel, name)
+        assert len(index) == n_protected(weight.shape[1], 0.05)
+        assert torch.equal(stored.protected_idx.long(), index), name
+        # a protected column is the original column rounded to FP16, nothing else
+        assert torch.equal(stored.dequantize()[:, index], weight[:, index].half().float()), name
+        expected_bytes += len(index) * (2 * weight.shape[0] + 4)  # FP16 column + int32 index
+    report, plain_report = storage_report(qmodel), storage_report(plain)
+    assert report["protected_bytes"] == expected_bytes
+    assert report["total_bytes"] == plain_report["total_bytes"] + expected_bytes
+    assert report["bits_per_weight"] == pytest.approx(
+        plain_report["bits_per_weight"] + 8 * expected_bytes / report["quantized_weights"])
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Apple MPS")
 def test_quantized_model_runs_on_mps_and_matches_cpu():
     """On Apple MPS a quantized model gives the same logits as on the CPU, up to round-off.
@@ -572,14 +682,29 @@ def test_quantized_model_runs_on_mps_and_matches_cpu():
     needs: indexing int8 / uint8 buffers, floor division to unpack nibbles, casts from float16.
     The test checks that these run on the MPS backend and agree with the CPU. The three specs
     cover the three storage paths: packed INT4 with group-wise scales, INT8 codes, FP16 data.
+    Each is tried both ways: quantized on the CPU and then moved, and quantized from a model
+    that already lives on the device, which is what the experiments do (the scales, the
+    rounding and the bit packing then run on MPS too). The last case adds protected columns.
+    Codes are not required to be bit-identical across devices, because a weight exactly
+    halfway between two codes may round differently; the logits must agree within round-off.
     Skipped on machines without MPS.
     """
     model = tiny_model()
+    on_device = copy.deepcopy(model).to("mps")
     x = torch.randint(100, (2, 16))
     for spec in (QuantSpec("int4", "group", 32), QuantSpec("int8", "per_tensor"), QuantSpec("fp16")):
         cpu = quantize_model(model, spec)(x)
-        mps = quantize_model(model, spec).to("mps")(x.to("mps")).cpu()
-        assert torch.allclose(cpu, mps, atol=1e-4), spec.label
+        moved = quantize_model(model, spec).to("mps")(x.to("mps")).cpu()
+        native = quantize_model(on_device, spec)(x.to("mps")).cpu()
+        assert torch.allclose(cpu, moved, atol=1e-4), spec.label
+        assert torch.allclose(cpu, native, atol=1e-4), spec.label
+    # protected columns, selected and stored on the device as in E4
+    stats = collect_input_absmax(on_device, [x.to("mps")])
+    selection = select_channels(on_device, 0.05, "activation", stats)
+    spec = QuantSpec("int4", "per_channel")
+    cpu = quantize_model(model, spec, protected={k: v.cpu() for k, v in selection.items()})(x)
+    native = quantize_model(on_device, spec, protected=selection)(x.to("mps")).cpu()
+    assert torch.allclose(cpu, native, atol=1e-4)
 
 
 def test_gpt2_in_place_quantization_matches_our_layers():
@@ -612,9 +737,9 @@ def test_gpt2_in_place_quantization_matches_our_layers():
     # the weights are overwritten in place, so the token table and the output head are still
     # one shared Parameter (GPT-2's weight tying) and cannot drift apart
     assert model.lm_head.weight is model.transformer.wte.weight
-    # Conv1D stores (in, out); per-channel must mean per OUTPUT channel, i.e. per column here
-    # (c_attn is stored as (32, 96); transposed it has our layout (96, 32), one row per output
-    # channel; it is quantized in that layout and transposed back for the comparison)
+    # Conv1D stores (in, out); per-channel must mean per OUTPUT channel, i.e. per column here.
+    # c_attn is stored as (32, 96); transposed it has our layout (96, 32), one row per output
+    # channel. It is quantized in that layout and transposed back for the comparison.
     c_attn = original.transformer.h[0].attn.c_attn.weight
     expected = QuantizedWeight(c_attn.T, spec).dequantize().T
     assert torch.equal(model.transformer.h[0].attn.c_attn.weight, expected)
@@ -625,8 +750,8 @@ def test_gpt2_in_place_quantization_matches_our_layers():
     assert torch.equal(model.transformer.h[0].attn.c_attn.bias, original.transformer.h[0].attn.c_attn.bias)
     assert torch.equal(model.transformer.ln_f.weight, original.transformer.ln_f.weight)
 
-    # only the selected component changes when one is named
-    # (E6 repeats the layer-sensitivity experiment on GPT-2 one component at a time)
+    # only the selected component changes when one is named (E6 repeats the layer-sensitivity
+    # experiment on GPT-2 one component at a time)
     partial = transformers.GPT2LMHeadModel(config).eval()
     partial.load_state_dict(original.state_dict())
     fake_quantize_gpt2(partial, spec, components=("mlp",))
@@ -649,14 +774,16 @@ def test_gpt2_in_place_quantization_matches_our_layers():
     # in the embedding layout (tokens, width) the input channels of the head are COLUMNS
     cols = chosen["wte"]
     assert torch.equal(prot.transformer.wte.weight[:, cols], wte[:, cols].half().float())
-    rows_in = chosen["h.0.c_attn"]                  # Conv1D: input channels are ROWS of the stored weight
+    # in the stored Conv1D layout (in, out) the input channels are ROWS
+    rows_in = chosen["h.0.c_attn"]
     assert torch.equal(prot.transformer.h[0].attn.c_attn.weight[rows_in], c_attn[rows_in].half().float())
     # the FP16 columns and their indices are charged to the storage estimate
     assert gpt2_storage_report(original, spec, chosen)["total_bytes"] > gpt2_storage_report(original, spec)["total_bytes"]
 
     report = gpt2_storage_report(original, spec)
-    # wte (shared with the head), wpe, c_attn, attention projection, c_fc, MLP projection
-    n_matrix = 60 * 32 + 16 * 32 + 32 * 96 + 32 * 32 + 32 * 128 + 128 * 32      # tied matrix counted once
+    # wte (shared with the head and counted once), wpe, c_attn, attention projection, c_fc,
+    # MLP projection
+    n_matrix = 60 * 32 + 16 * 32 + 32 * 96 + 32 * 32 + 32 * 128 + 128 * 32
     assert report["quantized_weights"] == n_matrix
     # a loose plausibility bound: the INT4 codes take an eighth of the FP32 bytes, and even
     # with the scales and the FP32 biases and LayerNorms the total stays below a quarter

@@ -3,8 +3,8 @@
 GPTModel (gpt/gpt.py) uses it for the two MLP layers of every transformer block (fc1, fc2) and
 for the output head that turns the residual stream into one logit per vocabulary entry. In the
 quantization code these are the "mlp" and "output_head" components (quant/convert.py): a
-CustomLinear is replaced by a QuantizedLinear that stores the same `weight` in FP16, INT8 or
-INT4 and keeps `bias` in FP32 (quant/layers.py).
+CustomLinear is replaced by a QuantizedLinear that stores `weight` in FP16, INT8 or INT4 and
+keeps `bias` in FP32 (quant/layers.py).
 """
 import torch
 
@@ -36,7 +36,6 @@ class CustomLinear(torch.nn.Module):
             (batch_size, sequence_length, input_size)
         returns : a tensor of size (..., output_size)
         """
-        # The matrix product acts on the last axis and broadcasts over all leading axes:
-        # (..., input_size) @ (input_size, output_size) -> (..., output_size). The same weights
-        # are therefore applied to every position of every sequence independently.
+        # The matrix product acts on the last axis and broadcasts over the leading ones, so the
+        # same weights are applied to every position: (..., input_size) -> (..., output_size).
         return x @ self.weight.T + self.bias

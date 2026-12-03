@@ -4,16 +4,19 @@
     python main.py --with-e6        the same plus E6, the optional pretrained GPT-2 extension
     python main.py --only e1 e2     a subset of the experiments (their rows replace the old ones)
     python main.py --skip e5        leave experiments out
-    python main.py --quick          a few-minute end-to-end smoke test (throw-away models)
+    python main.py --quick          a short end-to-end smoke test (briefly trained throw-away
+                                    models, everything written to results_quick/)
     python main.py --retrain        retrain the FP32 models instead of using checkpoints/
     python main.py --figures-only   redraw the figures from the existing results/results.csv
     python main.py --device cpu     force a device (default: CUDA, then Apple MPS, then CPU)
 
 Steps:
   1. data.prepare_booksum()   download BookSum, tokenize it with our BPE tokenizer (cached)
-  2. train.train_model()      only for model sizes that have no checkpoint in checkpoints/
+  2. train.train_model()      for the model sizes the chosen experiments need (all three for
+                              E5, the baseline for E1-E4, none for E6) that have no checkpoint
+                              in checkpoints/ yet
   3. experiments.EXPERIMENTS  each returns result rows; all rows go to results/results.csv
-  4. plots.make_all()         figures in results/figures/
+  4. plots.make_all()         figures in results/figures/ and tables in results/summary.md
 
 This file only orchestrates. It holds no model, quantizer or metric code: the experiments are
 defined in experiments.py, the metrics in evaluate.py, the quantizer in quant/ and the FP32
@@ -25,8 +28,9 @@ The study is post-training quantization, so training (step 2) is a prerequisite 
 of an experiment: the experiments load FP32 checkpoints and none of them trains or fine-tunes.
 
 Seeds are fixed everywhere (training, calibration subset, random channel draws, sampling,
-bootstrap), so a rerun on the same machine reproduces the tables. Timings and the last digits
-of the perplexities depend on the hardware (CPU vs Apple MPS vs CUDA arithmetic).
+bootstrap), so a rerun from the same checkpoints on the same machine reproduces the quality
+and storage columns. Timings vary from run to run, and the last digits of the perplexities
+depend on the hardware (CPU vs Apple MPS vs CUDA arithmetic).
 """
 
 import argparse
@@ -62,7 +66,6 @@ def select_experiments(only, skip, with_e6):
     if only:
         chosen = only
     else:
-        # the default set: every experiment that is not optional, plus the optional ones on request
         chosen = [name for name in EXPERIMENTS if with_e6 or name not in OPTIONAL_EXPERIMENTS]
     # iterate over EXPERIMENTS, not over `chosen`, so the order never depends on the command line
     return [name for name in EXPERIMENTS if name in chosen and name not in skip]
@@ -84,10 +87,10 @@ def parse_args():
                         help="experiments to leave out")
     parser.add_argument("--with-e6", action="store_true",
                         help="also run E6, the optional pretrained GPT-2 extension (downloads GPT-2 "
-                             "and WikiText-2; about 12 more minutes)")
+                             "and WikiText-2)")
     parser.add_argument("--device", default=None, help="cpu, mps or cuda (default: best available)")
     parser.add_argument("--quick", action="store_true",
-                        help="smoke test: trains tiny throw-away models and evaluates a slice of "
+                        help="smoke test: briefly trains throw-away models and evaluates a slice of "
                              "the test set; everything is written to results_quick/")
     parser.add_argument("--retrain", action="store_true", help="retrain the FP32 models from scratch")
     parser.add_argument("--figures-only", action="store_true", help="only redraw the figures")
@@ -97,7 +100,7 @@ def parse_args():
 def ensure_checkpoints(sizes, device, retrain=False, quick=False):
     """Train every requested model size that has no checkpoint yet (or all, with --retrain).
 
-    param sizes   : keys of train.MODEL_SIZES ("small", "medium", "large")
+    param sizes   : keys of train.MODEL_SIZES ("small", "medium", "large"); may be empty
     param device  : torch device to train on
     param retrain : True trains every requested size again, even if its checkpoint exists
     param quick   : True trains with a much smaller token budget (smoke test). Validation then
@@ -133,19 +136,58 @@ def write_results(rows, path, replaced_experiments):
         with open(path, newline="") as f:
             # rows read back are dicts of strings; they are written out again unchanged
             kept = [r for r in csv.DictReader(f) if r["experiment"] not in replaced_experiments]
-    with open(path, "w", newline="") as f:
+    # written to a temporary file that replaces the old one only when it is complete: an
+    # error while writing must not destroy the results that are already there
+    with open(path + ".tmp", "w", newline="") as f:
         # FIELDS fixes the column order. restval fills the columns a row does not have, e.g.
         # the speed and memory columns of an experiment that measures quality only.
         writer = csv.DictWriter(f, fieldnames=FIELDS, restval="")
         writer.writeheader()
-        writer.writerows(sorted(kept + rows, key=lambda r: r["experiment"]))   # stable: keeps run order
+        # sorted() is stable: inside one experiment the rows stay in the order they were run
+        writer.writerows(sorted(kept + rows, key=lambda r: r["experiment"]))
+    os.replace(path + ".tmp", path)
     print(f"wrote {len(kept) + len(rows)} rows to {path}")
+
+
+def check_same_baseline(ctx, path, replaced_experiments):
+    """Stop before a partial rerun mixes two FP32 baselines in one results file.
+
+    --only reruns some experiments and keeps the rows of the others. That is only sound if
+    the kept rows were measured against the same FP32 model, on the same windows and the same
+    device as the rows about to be added. Every row records the FP32 perplexity it was
+    compared with (ppl_fp32) and its number of scored tokens, so the kept rows can be checked
+    against the FP32 model that is loaded now. A full run replaces every row and has nothing
+    to check.
+
+    param ctx                  : the Context of this run (FP32 models, test rows, device)
+    param path                 : the existing results.csv, if any
+    param replaced_experiments : labels ("E1" ...) of the experiments about to be rerun
+    """
+    if not os.path.exists(path):
+        return
+    with open(path, newline="") as f:
+        kept = [r for r in csv.DictReader(f) if r["experiment"] not in replaced_experiments]
+    # one kept row per model of ours is enough: all rows of a model share its FP32 numbers
+    reference = {r["model"]: r for r in kept if r["model"] in train.MODEL_SIZES}
+    for model, row in reference.items():
+        if not os.path.exists(train.checkpoint_path(model)):
+            continue                       # this run does not use the model, nothing to compare
+        now = ctx.fp32_eval(model)
+        same_ppl = abs(float(row["ppl_fp32"]) / now["ppl"] - 1) < 1e-9
+        if not same_ppl or int(float(row["eval_tokens"])) != now["tokens"]:
+            raise SystemExit(
+                f"{path} holds {row['experiment']} rows measured against another FP32 '{model}' "
+                f"model, test set or device (FP32 perplexity {float(row['ppl_fp32']):.6f} on "
+                f"{row['eval_tokens']} tokens there, {now['ppl']:.6f} on {now['tokens']} tokens "
+                "now). Rerun all experiments with `python main.py`, or delete the file, so that "
+                "every row uses the same baseline.")
 
 
 def main():
     """Run the pipeline of the module docstring: data, checkpoints, experiments, CSV, figures.
 
-    With --figures-only the first three steps are skipped and only the figures are redrawn.
+    With --figures-only everything before the figures is skipped: the figures and the summary
+    tables are redrawn from the results.csv that is already on disk.
     """
     args = parse_args()
     # a smoke test gets its own output directory, so it can never overwrite the real results
@@ -158,8 +200,8 @@ def main():
 
     if not args.figures_only:
         # One device for training and for every quality number of the run: an explicit --device,
-        # otherwise the best one available. Generation speed is measured on the CPU as well and
-        # peak memory on the CPU only (see experiments.py).
+        # otherwise the best one available. Generation speed is measured on this device and on
+        # the CPU, peak memory on the CPU only (experiments.runtime_fields).
         device = torch.device(args.device) if args.device else train.pick_device()
         selected = select_experiments(args.only, args.skip, args.with_e6)
         print(f"device: {device}; torch {torch.__version__}; experiments: {' '.join(selected)}")
@@ -179,6 +221,8 @@ def main():
         # The context loads the held-out and calibration rows once and caches each FP32 model
         # and its FP32 evaluation, so all experiments compare against the same reference.
         ctx = Context(device, out_dir, quick=args.quick)
+        # checked before anything is computed, so no finished experiment is thrown away
+        check_same_baseline(ctx, results_csv, {name.upper() for name in selected})
         rows = []
         for name in selected:
             t0 = time.time()
@@ -191,7 +235,7 @@ def main():
 
     # The figures are always drawn from the CSV on disk, not from `rows`, so a full run and a
     # later --figures-only run produce them from the same data.
-    import plots                                   # imported late: needs matplotlib only here
+    import plots                                   # imported late: matplotlib is needed only here
     plots.make_all(out_dir)
 
 

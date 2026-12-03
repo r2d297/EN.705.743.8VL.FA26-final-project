@@ -5,9 +5,10 @@
     python main.py --figures-only   does the same as the first line
 
 This is the last step of the pipeline. main.py runs the experiments (experiments.py), writes
-their rows to <out_dir>/results.csv and then calls make_all(). Nothing in this file evaluates
-a model: every number shown was measured by evaluate.py and is only read back from disk, so
-the figures can be redrawn without rerunning an experiment.
+their rows to <out_dir>/results.csv and then calls make_all(). No model is evaluated here: the
+results are only read back from disk, so the figures can be redrawn without rerunning an
+experiment. The one computation on weights is in fig_weight_histogram(), which loads the
+baseline checkpoint and quantizes a single matrix on the CPU.
 
 Each figure answers one experiment's question:
 
@@ -25,8 +26,8 @@ Inputs besides results.csv, all optional: e4_activation_scores.pt / e6_activatio
 (calibration scores saved by E4 and E6), the baseline checkpoint gpt_medium.pt (weight
 histogram) and training/<size>_log.csv with <size>_summary.json (written by train.py).
 A fig_* function returns without drawing when the rows or files it needs are missing (for
-example when E6 was not run), so make_all() can be called on a partial results.csv and still
-produces every figure the data supports.
+example when E6 was not run), so make_all() can be called on a results.csv that holds only
+some of the experiments and still produces every figure the data supports.
 
 Throughout, "perplexity change" is the CSV column rel_ppl = PPL_quantized / PPL_FP32 - 1,
 shown in percent: 0 means the quantized model predicts the held-out text exactly as well as
@@ -55,15 +56,15 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 # data colors
 BLUE, ORANGE, AQUA, MAGENTA, GRAY = "#257de0", "#f47230", "#00b894", "#ee7fac", "#9c9c9c"
-# One fixed color per precision (fig_granularity), per channel-selection mode of E4
+# One fixed color per precision (fig_granularity), per channel-selection mode of E4 and E6
 # (fig_outliers) and per model size (fig_training). Figures that compare something else
 # (scale granularities, families of matrices) assign their colors locally.
 PRECISION_COLOR = {"fp16": AQUA, "int8": BLUE, "int4": ORANGE}
 MODE_COLOR = {"activation": BLUE, "weight": ORANGE, "random": GRAY}
 SIZE_COLOR = {"small": BLUE, "medium": ORANGE, "large": AQUA}
 
-# display names of the six groups of weight matrices (quant.COMPONENTS), which is what the
-# `components` column of an E3 row contains
+# display names of the six groups of weight matrices (quant.COMPONENTS), keyed by the value
+# of the `components` column in the single-component rows of E3
 COMPONENT_LABEL = {
     "token_embedding": "token embedding", "position_embedding": "position embedding",
     "W_qkv": "attention W_qkv", "W_o": "attention W_o", "mlp": "MLP (fc1, fc2)",
@@ -78,10 +79,10 @@ def use_style():
     """Set the matplotlib defaults shared by every figure (make_all() calls this once).
 
     Left-aligned bold titles, no top and right spines, a light grid drawn behind the data, no
-    tick marks, frameless legends, and white marker edges so that a marker stays distinct from
-    the line passing through it. Files are saved at 220 dpi and cropped to the drawn content
-    (savefig.bbox = "tight"), so the figsize of a figure only sets its proportions and the
-    size of the text relative to the plot.
+    major tick marks, frameless legends, and white marker edges so that a marker stays
+    distinct from the line passing through it. Files are saved at 220 dpi and cropped to the
+    drawn content plus a 0.05 inch margin (savefig.bbox = "tight"), so the size of a saved
+    image follows what was drawn and is only roughly the figsize.
     """
     plt.rcParams.update({
         "font.family": ["Helvetica Neue", "Arial", "DejaVu Sans"], "font.size": 8,
@@ -97,12 +98,12 @@ def use_style():
     })
 
 
-# ---- loading --------------------------------------------------------------------------------
+# ---- loading and shared helpers ---------------------------------------------------------------
 
-# The columns of results.csv (experiments.FIELDS) that hold numbers; the csv module returns
-# every cell as text. The other columns (experiment, model, config, precision, granularity,
-# group_size, components, protect_mode, seed) stay strings, which is why select() is called
-# with string values and granularity_label() converts group_size itself.
+# The columns of results.csv (experiments.FIELDS) that load_results() converts to numbers; the
+# csv module returns every cell as text. The other columns (experiment, model, config,
+# precision, granularity, group_size, components, protect_mode, seed) stay strings: select()
+# is given string values for them and granularity_label() converts group_size itself.
 NUMERIC = {"protect_fraction", "ppl", "ppl_fp32", "rel_ppl", "rel_ppl_lo", "rel_ppl_hi", "top1_agreement",
            "kl", "storage_mb", "compression", "bits_per_weight", "scales_mb", "protected_mb",
            "quantized_weights", "peak_mem_mb", "transient_mem_mb", "tok_s_cpu", "tok_s_gpu", "eval_tokens"}
@@ -139,8 +140,9 @@ def select(rows, **conditions):
     param rows       : result rows from load_results()
     param conditions : column=value pairs that must all hold. Values are compared with ==, so
                        a text column needs a string, and "" selects the rows where the column
-                       is blank (components="" keeps the rows that are not restricted to one
-                       component, protect_mode="" those without protected channels).
+                       is blank. fig_granularity() passes components="" for the rows with
+                       every component quantized and protect_mode="" for those without
+                       protected channels (E4 marks its unprotected row "none", not blank).
 
     returns a new list, empty when nothing matches
     """
@@ -187,17 +189,15 @@ def label_bars(ax, bars, texts, horizontal=False, pad=2):
     param ax         : the axes the bars were drawn in
     param bars       : the container returned by ax.bar() or ax.barh()
     param texts      : one already formatted string per bar, in the same order
-    param horizontal : True for barh() bars (text to the right of the tip), False for
-                       vertical bars (text above the tip)
-    param pad        : gap between the tip and the text, in points
+    param horizontal : True for barh() bars, False for vertical bars
+    param pad        : gap between the tip and the text, in points and not in data units, so
+                       that it looks the same in every panel whatever the axis range
 
-    The gap is given in points and not in data units, so it looks the same in every panel
-    whatever the axis range. The text is placed beyond the tip of the bar: above or to the
-    right for a non-negative value, below or to the left for a negative one.
+    The text is placed beyond the tip of the bar: above (vertical bars) or to the right
+    (horizontal bars) for a non-negative value, below or to the left for a negative one.
     """
     for bar, text in zip(bars, texts):
         if horizontal:
-            # a bar of a negative value points left, so its label goes to the left of the tip
             negative = bar.get_width() < 0
             ax.annotate(text, (bar.get_width(), bar.get_y() + bar.get_height() / 2),
                         xytext=(-pad if negative else pad, 0), textcoords="offset points",
@@ -218,7 +218,7 @@ def fig_precision(rows, out_dir):
     scales) and one panel per quantity: bytes stored in the state_dict, peak tensor memory
     while generating on the CPU, perplexity change relative to FP32, and CPU generation
     speed. The quantities have different units, so every panel has its own y axis and the
-    exact value is printed on each bar.
+    exact value is printed at the tip of each bar.
 
     param rows    : all result rows from load_results()
     param out_dir : results directory; the file goes to <out_dir>/figures/
@@ -246,9 +246,12 @@ def fig_precision(rows, out_dir):
         ax.set_title(title, fontsize=7.5)
         ax.grid(axis="x", visible=False)      # x holds categories: no vertical grid lines
         # Bars start at 0 so that their heights can be compared; 18% headroom keeps the label
-        # of the tallest bar inside the axes. The lower limit only moves below 0 when a value
-        # is negative (a quantized model can score marginally better than its FP32 original).
-        ax.set_ylim(min(0, min(values) * 1.2), max(values) * 1.18)
+        # of the tallest bar inside the axes. The lower limit moves below 0 only when a value
+        # is negative (a quantized model can score marginally better than its FP32 original):
+        # then 15% of the plotted range is added below the lowest value, which is the room the
+        # label under that bar needs.
+        low, high = min(values), max(values)
+        ax.set_ylim(0 if low >= 0 else low - 0.15 * (high - low), high * 1.18)
     fig.tight_layout(w_pad=1.2)
     save(fig, out_dir, "fig_e1_precision.png")
 
@@ -287,13 +290,13 @@ def _format_pct(value):
 def fig_granularity(rows, out_dir):
     """E2 (and E6 if present): perplexity change for each way of sharing scales, from one scale
     per tensor to one per 32 weights. One panel per model; the tick labels also give the scale
-    overhead in bits per weight. The y axis is logarithmic above 0.01% and linear below.
+    overhead in bits per weight. The y axis is linear between -0.01% and +0.01% and
+    logarithmic beyond.
 
-    The weights that share a scale are rounded with the same step, absmax / qmax, where absmax
-    is the largest |w| among them. Splitting a group can only lower the absmax of its parts,
-    so a finer granularity never makes a rounding step larger, and it is paid for with more
-    FP32 scales to store. The x axis runs from the coarsest to the finest option
-    (GRANULARITY_ORDER) and there is one line for INT4 and one for INT8.
+    Weights that share a scale are rounded with the same step, absmax / qmax over them, so
+    splitting a group never makes a step larger; the price is more FP32 scales to store. The
+    x axis runs from the coarsest to the finest option (GRANULARITY_ORDER), with one line for
+    INT4 and one for INT8.
 
     param rows    : all result rows from load_results()
     param out_dir : results directory; the file goes to <out_dir>/figures/
@@ -316,7 +319,7 @@ def fig_granularity(rows, out_dir):
     for ax, (exp, title) in zip(axes[0], panels):
         sel = [r for r in select(rows, experiment=exp, components="", protect_mode="") if r["granularity"]]
         by_key = {(r["precision"], granularity_label(r)): r for r in sel}
-        lowest = 0.0                      # smallest plotted value, for the lower axis limit
+        lowest = 0.0                      # most negative plotted value, for the lower axis limit
         for precision in ("int4", "int8"):
             y = [pct(by_key[(precision, g)]["rel_ppl"]) for g in GRANULARITY_ORDER]
             lowest = min(lowest, min(y))
@@ -336,9 +339,9 @@ def fig_granularity(rows, out_dir):
         # 0.4 decades of the logarithmic part.
         ax.set_yscale("symlog", linthresh=0.01, linscale=0.4)
         # On a log axis headroom is a factor, not an offset: 4 times the autoscaled top leaves
-        # room for the labels written above the highest points. The axis starts at 0, or below
-        # the lowest point if a quantized model came out marginally better than FP32 (a point
-        # outside the axes would be dropped together with its label).
+        # room for the labels written above the highest points. The axis starts at 0, or at
+        # twice the most negative value if a quantized model came out marginally better than
+        # FP32 (a point outside the axes would be dropped together with its label).
         ax.set_ylim(min(0.0, 2 * lowest), ax.get_ylim()[1] * 4)
         ax.set_xlim(-0.45, len(x) - 0.55)
         ax.grid(axis="x", visible=False)
@@ -397,7 +400,8 @@ def fig_sensitivity(rows, out_dir):
     ax.tick_params(axis="y", labelcolor=INK)
     ax.grid(axis="y", visible=False)
     ax.set_xlabel("perplexity change vs FP32 (%), one component in INT4, the rest in FP32")
-    # 16% of extra x range, so the value printed after the longest bar stays inside the axes
+    # 16% of the data range added at both ends of the x axis, so the value printed after the
+    # longest bar stays inside the axes
     ax.margins(x=0.16)
     ax.legend(loc="lower right")
     save(fig, out_dir, "fig_e3_sensitivity.png")
@@ -442,9 +446,9 @@ def fig_outliers(rows, out_dir, experiment, scores_file, families, filename, mod
     param families    : OUR_FAMILIES or GPT2_FAMILIES, how the matrices are grouped into lines
     param filename    : name of the PNG file
     param model_title : model name for the title of the left panel
-    param log_y       : True draws the right panel on a logarithmic y axis, for a model whose
-                        perplexity changes span orders of magnitude (make_all() sets it for
-                        GPT-2); False draws a linear axis starting at 0
+    param log_y       : True draws the right panel on a logarithmic y axis, meant for
+                        perplexity changes that span orders of magnitude (make_all() passes
+                        True for the GPT-2 figure); False draws a linear axis that includes 0
 
     Skipped when the experiment has no rows with protected channels or the score file does
     not exist.
@@ -481,10 +485,12 @@ def fig_outliers(rows, out_dir, experiment, scores_file, families, filename, mod
     ax2.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}x"))
     ax2.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     top = max(line.get_ydata().max() for line in ax2.get_lines())
-    if top < 8:                                   # no outliers: a narrow range needs explicit ticks
-        # (every score is below 8x its layer median; a log axis that spans less than a decade
-        # has too few decade ticks, so the range is fixed and powers of two are labelled)
-        ax2.set_ylim(0.18, 5)
+    if top < 8:
+        # No score reaches 8x the median of its matrix. A log axis that spans less than a
+        # decade has too few decade ticks, so powers of two are labelled and the range is
+        # 0.18x to 5x, widened if a curve goes beyond it.
+        bottom = min(line.get_ydata().min() for line in ax2.get_lines())
+        ax2.set_ylim(min(0.18, 0.85 * bottom), max(5, 1.15 * top))
         ax2.set_yticks([0.25, 0.5, 1, 2, 4])
     else:
         # keep the autoscaled top, but let the axis reach down to 0.05x at least
@@ -531,16 +537,16 @@ def fig_outliers(rows, out_dir, experiment, scores_file, families, filename, mod
     ax.set_ylabel("perplexity change vs FP32 (%)")
     ax.set_title("INT4 per-channel + protected channels")
     if log_y:
-        # The axis starts at a change of 1%, or lower if a result is below that, and gets a
-        # factor 3 of headroom above the data. A log axis cannot show values <= 0.
+        # A log axis cannot show values <= 0, so the lower limit is taken from the positive
+        # values only: a change of 1%, or half the smallest value if that is lower. The top
+        # gets a factor 3 of headroom above the autoscaled limit.
         ax.set_yscale("log")
         positive = [value for value in plotted if value > 0]
         ax.set_ylim(min(1.0, 0.5 * min(positive)) if positive else 1.0, ax.get_ylim()[1] * 3)
     else:
-        # From 0 to just above the unprotected value, so the height of a point can be read as
-        # the part of the unprotected perplexity change that is left. The limits widen if a
-        # draw is worse than the unprotected model or a result is negative, so that no point
-        # falls outside the axes.
+        # From 0 to 12% above the largest plotted value, normally the unprotected one, so the
+        # height of a point can be read as the part of the unprotected perplexity change that
+        # is left. The lower limit moves below 0 only if a result is negative.
         ax.set_ylim(min(0.0, 1.12 * min(plotted)), 1.12 * max(plotted))
     ax.legend(loc="lower left", title="channels chosen by", alignment="left")
     ax.get_legend().get_title().set_fontsize(7.5)
@@ -573,8 +579,10 @@ def fig_model_size(rows, out_dir):
     series = [("INT4 per-tensor", MAGENTA), ("INT4 per-channel", ORANGE), ("INT8 per-channel", BLUE), ("FP16", AQUA)]
     fig, ax = plt.subplots(figsize=(3.9, 2.7))
     x = np.arange(len(sizes))
+    lowest = 0.0                          # smallest plotted value, for the lower axis limit
     for config, color in series:
         y = [pct(select(e5, model=s, config=config)[0]["rel_ppl"]) for s in sizes]
+        lowest = min(lowest, min(y))
         ax.plot(x, y, marker="o", color=color, label=config)
         # only the last point of each line is labelled, to the right of it
         ax.annotate(f"{y[-1]:+.2f}%", (x[-1], y[-1]), xytext=(7, 0), textcoords="offset points",
@@ -588,12 +596,13 @@ def fig_model_size(rows, out_dir):
         weights = select(e5, model=s, config="FP16")[0]["quantized_weights"]
         ticks.append(f"{s} ({weights / 1e6:.1f}M)\nFP32 ppl {row['ppl']:.1f}")
     ax.set_xticks(x, ticks)
-    # Same axis as in fig_granularity: logarithmic above a change of 0.01%, linear around 0, so
-    # formats whose changes differ by orders of magnitude share one plot. The lower limit is
-    # just below 0 so that a change of zero (or marginally less) is still inside the axes; the
+    # The scale of fig_granularity: linear between -0.01% and +0.01%, logarithmic beyond, so
+    # that formats whose changes differ by orders of magnitude share one plot. The lower limit
+    # is -0.004 (percent, inside the linear part), which keeps a change of 0 or marginally
+    # below it inside the axes, and moves further down if a line goes lower than that; the
     # factor 2.5 at the top is headroom.
     ax.set_yscale("symlog", linthresh=0.01, linscale=0.4)
-    ax.set_ylim(-0.004, ax.get_ylim()[1] * 2.5)
+    ax.set_ylim(min(-0.004, 2 * lowest), ax.get_ylim()[1] * 2.5)
     ax.set_ylabel("perplexity change vs own FP32 (%)")
     # extra room on the right for the value printed after the last point of each line
     ax.set_xlim(-0.25, len(sizes) - 1 + 0.55)
@@ -606,9 +615,9 @@ def fig_model_size(rows, out_dir):
 # ---- supporting figures ------------------------------------------------------------------------
 
 def fig_weight_histogram(out_dir, checkpoint, matrix="layers.0.mha.W_qkv"):
-    """Why a coarse scale hurts at 4 bits: (left) the weights of one matrix against the 15
-    levels of a per-tensor INT4 grid; (right) how often each integer code is used when the
-    scale is shared by the whole tensor, by a row, or by 32 weights.
+    """One weight matrix on the INT4 grid: (left) its weights against the 15 levels of a
+    per-tensor INT4 grid; (right) how often each integer code is used when the scale is shared
+    by the whole tensor, by a row, or by 32 weights.
 
     This figure has no experiment of its own; it illustrates the mechanism behind E2. A
     per-tensor scale is set by the single largest |w| of the matrix, so its 15 levels are
@@ -656,7 +665,8 @@ def fig_weight_histogram(out_dir, checkpoint, matrix="layers.0.mha.W_qkv"):
 
     codes_axis = np.arange(-7, 8)
     width = 0.27
-    # three bars side by side at every code: i - 1 = -1, 0, +1 shifts them around the tick
+    # Three bars side by side at every code: i - 1 = -1, 0, +1 shifts them around the tick.
+    # Per-tensor and per-channel scales have the colors they have in fig_sensitivity.
     for i, (label, granularity, group, color) in enumerate([
             ("per-tensor", "per_tensor", None, ORANGE), ("per-channel", "per_channel", None, BLUE),
             ("group-32", "group", 32, AQUA)]):
@@ -677,7 +687,7 @@ def fig_weight_histogram(out_dir, checkpoint, matrix="layers.0.mha.W_qkv"):
 
 
 def fig_training(out_dir):
-    """Validation loss of the three FP32 models; the dot marks the checkpoint that was kept.
+    """Validation loss of the FP32 models in training; the dot marks the checkpoint that was kept.
 
     Background for all experiments: these are the models that get quantized. The curves are
     read from <out_dir>/training/<size>_log.csv and the parameter counts in the legend from
@@ -720,8 +730,12 @@ def fig_training(out_dir):
     ax.set_xlabel("training tokens processed (millions)")
     ax.set_ylabel("validation loss (nats per token)")
     # Never show more than 5 nats: losses above that, if the first validation passes produce
-    # any, would compress the range in which the three curves differ.
-    ax.set_ylim(top=min(ax.get_ylim()[1], 5.0))
+    # any, would compress the range in which the three curves differ. The cap is applied only
+    # if the curves get below it (the briefly trained models of --quick do not); otherwise it
+    # would lie under the whole plot and leave the axes empty.
+    low, high = ax.get_ylim()
+    if low < 5.0:
+        ax.set_ylim(top=min(high, 5.0))
     ax.legend(loc="upper right")
     save(fig, out_dir, "fig_training.png")
 
@@ -751,15 +765,9 @@ def fig_architecture(out_dir):
     quant_fill, fp32_fill, store_fill = "#cce3fd", "#efefef", "#fde3d3"
 
     def box(x, y, w, h, text, fill, size=6.8, weight="normal"):
-        """Rounded box with centred text.
-
-        param x, y   : lower left corner
-        param w, h   : width and height
-        param text   : label, may contain line breaks
-        param fill   : face color
-        param size   : font size in points
-        param weight : font weight
-        """
+        """Rounded box with lower left corner (x, y), width w and height h, filled with `fill`.
+        `text` (it may contain line breaks) is centred in it; `size` is its font size in
+        points and `weight` its font weight."""
         ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0,rounding_size=0.8", linewidth=0.8,
                                     edgecolor=AXIS, facecolor=fill))
         ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=size, color=INK, weight=weight)
@@ -871,8 +879,9 @@ def _table(header, body):
 
 
 def _quality_cells(r):
-    """The four quality cells that every table shares, in the order of the `quality` header
-    in write_summary().
+    """The four quality cells shared by the tables of E1, E2, E3, E5 and E6, in the order of
+    the `quality` header in write_summary(). (E4 averages its random draws and builds its own
+    cells.)
 
     param r : one result row
 
@@ -887,7 +896,7 @@ def _quality_cells(r):
 
 
 def write_summary(rows, out_dir):
-    """results/summary.md: one table per experiment, the numbers quoted in the report.
+    """<out_dir>/summary.md: the tables of every experiment, the numbers quoted in the report.
 
     param rows    : all result rows from load_results(); make_all() only calls this when
                     there is at least one
@@ -895,10 +904,11 @@ def write_summary(rows, out_dir):
 
     The figures show trends; this file holds the exact values behind them, including the
     bootstrap intervals, top-1 agreement and KL divergence, which the figures do not show.
-    A section is written only for an experiment that has rows. Rows appear in CSV order,
-    except in E4, where the rows are grouped by protected fraction and the random draws of
-    one fraction are averaged into a single line. A speed that was not measured (no GPU)
-    is printed as "-".
+    A section is written only for an experiment that has rows. The sections come in the order
+    E1, E2, E6, E3, E4, E5, because E6 is written by the same loop as E2. Rows appear in CSV
+    order, except in E4, where the rows are grouped by protected fraction and the random
+    draws of one fraction are averaged into a single line. A speed that was not measured (no
+    GPU) is printed as "-".
     """
     # titles of the four columns produced by _quality_cells()
     quality = ["perplexity", "change vs FP32 [95% CI]", "top-1 agreement", "KL (nats)"]
@@ -999,7 +1009,8 @@ def make_all(out_dir=None):
     # The histogram shows the baseline model of E1-E4 (experiments.BASELINE = "medium"). A
     # --quick run keeps its throw-away checkpoints inside results_quick/ (main.py redirects
     # them with train.set_output_dirs()), so that directory is recognized by its name and the
-    # histogram is drawn from the model its results were measured on.
+    # histogram is drawn from the model its results were measured on. normpath() drops a
+    # trailing slash, which would otherwise leave basename() empty.
     checkpoint_dir = os.path.join(out_dir, "checkpoints") \
         if os.path.basename(os.path.normpath(out_dir)) == "results_quick" \
         else os.path.join(ROOT, "checkpoints")

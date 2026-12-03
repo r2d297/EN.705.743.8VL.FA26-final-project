@@ -54,9 +54,9 @@ class Tokenizer:
     token_to_id : the inverse mapping, token string -> id
     merges : the learned merges as (left, right) tuples, in the order they were learned
     merge_rank : (left, right) -> index in merges; a lower rank is applied first
-    unknown_chars : running count of characters that encode() dropped because they have no
-        token. It is never reset here; a caller that wants a count per text sets it to 0
-        first (data.py does this for each split).
+    unknown_chars : running count of characters that tokenize() / encode() dropped because
+        they have no token. It is never reset here; a caller that wants a count per text sets
+        it to 0 first (data.py does this for each split).
     '''
 
     # A word is an optional leading space plus a run of non-space characters
@@ -72,7 +72,7 @@ class Tokenizer:
         param vocab_file : a string path to vocab.txt, one token per line
         param merges_file : a string path to merges.json, a list of [left, right] pairs
         '''
-        # vocab.txt: one token per line, line number == token id.
+        # vocab.txt: one token per line, line number (from 0) == token id.
         # rstrip("\n"), not strip(): many tokens start with a space, one is a space.
         with open(vocab_file, encoding="utf-8") as f:
             self.vocab = [line.rstrip("\n") for line in f]
@@ -92,7 +92,8 @@ class Tokenizer:
         self.unknown_chars = 0
         # word -> (subwords, number of dropped characters). Text repeats the same words over
         # and over, so each distinct word runs the merge loop of _bpe() only once. The dropped
-        # count is cached too, so that unknown_chars stays exact on cache hits.
+        # count is cached too, so that unknown_chars stays exact on cache hits. The cache is
+        # never emptied: it holds one entry per distinct word seen.
         self._cache = {}
 
     # ------------------------------------------------------------------ #
@@ -119,7 +120,8 @@ class Tokenizer:
             return symbols
 
         # Start from single characters. There is no "unknown" token, so a character that is
-        # not in the vocabulary cannot be represented and is left out.
+        # not in the vocabulary cannot be represented and is left out; its two neighbours
+        # become adjacent and can be merged like any other pair.
         symbols = [c for c in word if c in self.token_to_id]
         n_unknown = len(word) - len(symbols)
         self.unknown_chars += n_unknown

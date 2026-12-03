@@ -1,32 +1,38 @@
 """Data preparation.
 
 BookSum (Kryscinski et al., 2022), full-book version: 151 training, 19 validation and 17 test
-books, already split by book. The text is cleaned exactly as in Assignment 2 (newlines become
+books, already split by book. Two validation books turn out to be second copies of a training
+book and of a test book; they are removed (see drop_duplicate_books), which leaves 17
+validation books. The text is cleaned exactly as in Assignment 2 (newlines become
 spaces, runs of whitespace collapse), tokenized with our Assignment 2 BPE tokenizer (vocabulary
 size 2,000, trained here on the training books only) and cut into rows of seq_len + 1 token
 ids, so that a row holds seq_len inputs and the same sequence shifted by one as targets.
 
 Files written to data/ (see prepare_booksum):
-    train.npy   every row of every training book                      (training)
-    val.npy     an evenly spaced subset of rows from every validation book (model selection)
-    test.npy    an evenly spaced subset of rows from every test book   (all reported perplexities)
-    calib.npy   64 random training rows                                (E4 calibration)
-    meta.json   counts and bookkeeping
+    train.npy   every row of every training book                    (training)
+    val.npy     evenly spaced rows from every validation book       (model selection)
+    test.npy    evenly spaced rows from every test book             (every perplexity of E1-E5)
+    calib.npy   64 random training rows                             (E4 calibration)
+    meta.json   the settings, the dropped books, counts per split and rows taken per book
+The data/ directory is not committed. tokenizer/checksums.json holds fingerprints of these
+files, and every run compares the rebuilt files with them (see verify_checksums).
+prepare_wikitext2() adds data/wikitext2_<split>_<seq_len>.npy for the optional E6.
 
 Design decisions:
 
 Split by book. Rows cut from one book share its characters, vocabulary and style. A random
 split of rows would place close neighbours of training rows in the test set, and a low
 held-out perplexity could then come from recognizing the book and not from modeling the
-language. BookSum is already partitioned into whole books, and prepare_booksum() verifies that
-no identical book text appears in two splits.
+language. BookSum is already partitioned into whole books, but the same work can be filed
+under two ids, so prepare_booksum() also removes held-out books that share text with a split
+they have to be independent of. The dataset snapshot is pinned (BOOKSUM_REVISION).
 
 Non-overlapping windows. A book is cut into consecutive rows that share no token, so every
 token is a prediction target at most once. The mean loss is then an average over distinct
-tokens, one training epoch presents each token once, and the windows are separate samples that
-evaluate.relative_ppl_interval() can resample in its bootstrap. The price is that the first
-positions of a window are predicted from very little context; this is the same for the FP32
-model and for every quantized model, which are always scored on the same windows.
+tokens, one pass over the rows presents each token once, and the windows are separate samples
+that evaluate.relative_ppl_interval() can resample in its bootstrap. The price is that the
+first positions of a window are predicted from very little context; this is the same for the
+FP32 model and for every quantized model, which are always scored on the same windows.
 
 Rows of seq_len + 1 ids. Next-token prediction needs a target for every input position,
 including the last one, so a row stores one id more than the context length: row[:-1] are the
@@ -34,21 +40,25 @@ seq_len inputs and row[1:] the seq_len targets (train.train_model and evaluate.e
 the rows this way).
 
 Evaluation subsets. Validation is repeated throughout training and every quantized
-configuration of every experiment is scored on test.npy, so both are fixed subsets of their
-splits, picked by spread_subset() to cover every book and every part of each book.
+configuration of E1-E5 is scored on test.npy, so both are fixed subsets of their splits,
+picked by spread_subset() to cover every book and every part of each book.
 
 Who uses this module:
     main.py          prepare_booksum(), before training and the experiments
     train.py         load_split("train") and load_split("val"); prepare_booksum() when run
                      as a script
-    experiments.py   load_split("test"), load_split("calib") and load_tokenizer() in Context;
+    experiments.py   load_split("test"), load_split("val"), load_split("calib") and
+                     load_tokenizer() in Context;
                      prepare_wikitext2() in E6
 
 Run directly to (re)build everything:   python data.py
+(with --freeze, the fingerprints of the rebuilt files become the new reference)
 """
 
+import hashlib
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -64,10 +74,26 @@ TOKENIZER_DIR = os.path.join(ROOT, "tokenizer")
 
 # Hugging Face Hub id of the corpus; its "books" configuration holds the full book texts.
 BOOKSUM = "ubaada/booksum-complete-cleaned"
+# Commit of the dataset repository on the Hugging Face Hub that the checkpoints and results in
+# this repository were produced with. Pinning it means a later change of the dataset cannot
+# silently change the held-out windows.
+BOOKSUM_REVISION = "ac3b2a4b161716d5611fcc98a50051f451d91ef7"
+
+# A held-out book is treated as a duplicate when more than this share of its long sentences
+# also occurs in another split (see drop_duplicate_books). Measured on the pinned snapshot,
+# the two duplicated books share 97% and 24% of their sentences and every other book less
+# than 1%, so any threshold between those groups gives the same result.
+DUPLICATE_SHARE = 0.10
+
+# SHA-256 fingerprints of the packed splits and of the tokenizer files the committed
+# checkpoints and results belong to (written by `python data.py --freeze`). data/ is not part
+# of the repository and is rebuilt on every machine; this file is how a rebuild is recognized
+# as identical to the original.
+CHECKSUM_FILE = os.path.join(TOKENIZER_DIR, "checksums.json")
 
 # Base vocabulary of the Assignment 2 tokenizer: every character it can represent. Characters
-# outside this set (mostly typographic quotes and dashes) are dropped at encoding time; the
-# fraction dropped is recorded in meta.json.
+# outside this set (in BookSum mostly typographic dashes and quotes) are dropped at encoding time;
+# the fraction dropped is recorded per split in meta.json.
 # BPE training starts from these single characters and appends merged tokens until the
 # vocabulary has vocab_size entries. The space is the only whitespace character in the set,
 # which is why clean_text() reduces every kind of whitespace to single spaces first.
@@ -96,16 +122,111 @@ def load_tokenizer():
     """The BPE tokenizer shipped in tokenizer/ (built by prepare_booksum).
 
     returns a gpt.tokenizer.Tokenizer read from tokenizer/vocab.txt and tokenizer/merges.json.
-    Token ids are line numbers of vocab.txt, so the ids stored in data/*.npy are only
-    meaningful together with these two files.
+    Token ids are line numbers of vocab.txt, so the ids stored in train, val, test and
+    calib.npy are only meaningful together with these two files.
     """
     return Tokenizer(os.path.join(TOKENIZER_DIR, "vocab.txt"), os.path.join(TOKENIZER_DIR, "merges.json"))
 
 
 def _count_lines(path):
-    """Number of lines of a text file (the vocabulary file holds one token per line)."""
+    """Number of lines of a text file (the vocabulary file holds one token per line).
+
+    prepare_booksum() uses it to compare the size of the stored vocabulary with the requested
+    vocab_size.
+    """
     with open(path, encoding="utf-8") as f:
         return sum(1 for _ in f)
+
+
+def long_sentences(text, min_chars=60):
+    """The long sentences of a book, as a set: a fingerprint for finding duplicated books.
+
+    Two copies of the same work share most of their sentences even when the front matter,
+    the line breaks or a few spellings differ, while two different books share almost none.
+    Short pieces ("Yes, my lord") are left out because they recur in unrelated books.
+
+    param text      : a cleaned book text (see clean_text)
+    param min_chars : pieces shorter than this are ignored
+    returns a set of strings, the pieces between ". " separators that are long enough
+    """
+    return {piece for piece in text.split(". ") if len(piece) >= min_chars}
+
+
+def drop_duplicate_books(splits, threshold=DUPLICATE_SHARE):
+    """Remove held-out books whose text also occurs in a split they must be independent of.
+
+    BookSum is split by book, but the same work can be filed under two ids (two editions of
+    one play, for example). A test book that is also a training book would be scored on text
+    the model has seen; a validation book that is also a training or a test book would let
+    seen or held-out text take part in choosing the checkpoint. Training books are never
+    removed: test books are checked against training, then validation books against training
+    and test.
+
+    param splits    : dict split name -> list of (book id, title, cleaned text); the lists of
+                      "test" and "validation" are replaced by filtered ones
+    param threshold : a book is dropped when more than this share of its long sentences is
+                      found in one of the other splits
+    returns a list with one dictionary per dropped book (split, bid, title, the split it
+    shares text with, and the share), in the order they were found
+    """
+    dropped = []
+    pools = {}                 # split name -> long sentences of all its (kept) books
+    for name, others in (("train", ()), ("test", ("train",)), ("validation", ("train", "test"))):
+        kept = []
+        for bid, title, text in splits[name]:
+            own = long_sentences(text)
+            # share of this book's sentences that occur in each split it is checked against
+            shares = {other: len(own & pools[other]) / max(len(own), 1) for other in others}
+            worst = max(shares, key=shares.get) if shares else None
+            if worst is not None and shares[worst] > threshold:
+                dropped.append(dict(split=name, bid=bid, title=title, shares_text_with=worst,
+                                    share=round(shares[worst], 3)))
+            else:
+                kept.append((bid, title, text))
+        splits[name] = kept
+        # built from the kept books only, so a later split is compared with what is really used
+        pools[name] = set().union(*(long_sentences(text) for _, _, text in kept))
+    return dropped
+
+
+def data_checksums():
+    """SHA-256 fingerprints of everything the experiments read: packed splits and tokenizer.
+
+    An array is hashed through its dtype, shape and raw values, not through its .npy file, so
+    the fingerprint does not depend on the NumPy version that wrote the file.
+
+    returns a dict name -> hex digest for train, val, test, calib, vocab.txt and merges.json
+    """
+    sums = {}
+    for name in ("train", "val", "test", "calib"):
+        rows = np.load(os.path.join(DATA_DIR, f"{name}.npy"))
+        sums[name] = hashlib.sha256(f"{rows.dtype}{rows.shape}".encode() + rows.tobytes()).hexdigest()
+    for name in ("vocab.txt", "merges.json"):
+        with open(os.path.join(TOKENIZER_DIR, name), "rb") as f:
+            sums[name] = hashlib.sha256(f.read()).hexdigest()
+    return sums
+
+
+def verify_checksums():
+    """Compare the data on disk with the fingerprints in tokenizer/checksums.json.
+
+    A mismatch does not stop the run, because the code still works on the rebuilt data, but
+    it is reported loudly: the committed checkpoints were selected with the original
+    validation rows, and the committed results were measured on the original test rows.
+
+    returns the list of names that differ (empty if all match or if there is no checksum file)
+    """
+    if not os.path.exists(CHECKSUM_FILE):
+        return []
+    with open(CHECKSUM_FILE) as f:
+        expected = json.load(f)
+    actual = data_checksums()
+    changed = [name for name in expected if actual.get(name) != expected[name]]
+    if changed:
+        print(f"[data] WARNING: {', '.join(changed)} differ from the data the committed checkpoints "
+              f"and results were produced with ({os.path.relpath(CHECKSUM_FILE, ROOT)}). Numbers "
+              "from this run are not comparable with the committed results.")
+    return changed
 
 
 def pack_rows(ids, row_len):
@@ -119,8 +240,8 @@ def pack_rows(ids, row_len):
     share no token. A text shorter than row_len gives an array with zero rows.
 
     uint16 holds ids up to 65,535, which is enough for the 2,000-token vocabulary and takes a
-    quarter of the space of int64; a larger vocabulary would not fit. The rows are converted to
-    int64 only batch by batch, when they are moved to the model.
+    quarter of the space of int64; a vocabulary of more than 65,536 tokens would not fit. The
+    rows are converted to int64 only batch by batch, when they are moved to the model.
     """
     n_rows = len(ids) // row_len
     return np.asarray(ids[:n_rows * row_len], dtype=np.uint16).reshape(n_rows, row_len)
@@ -141,7 +262,8 @@ def spread_subset(books, target_rows):
     param target_rows : total number of rows wanted
     returns (rows, quota). rows is one uint16 array (sum(quota), row_len), books in their
     original order and rows in reading order. quota[i] is the number of rows taken from book
-    i. Fewer than target_rows rows are returned only if all books together hold fewer.
+    i. Fewer than target_rows rows are returned only if all books together hold fewer. `books`
+    must not be empty (np.concatenate needs at least one array).
     """
     # Step 1, how many rows per book. Each pass divides what is still missing equally among
     # the books that have rows left; a book that runs out is capped at its length, and the
@@ -160,8 +282,9 @@ def spread_subset(books, target_rows):
             quota[i] += take
             remaining -= take
     # Step 2, which rows of each book. q equally spaced positions from the first row to the
-    # last, so the opening, the middle and the end of the book are all represented. Since
-    # q <= len(rows), the positions are at least one row apart and no row is picked twice.
+    # last, so the opening, the middle and the end of the book are all represented (q = 1
+    # takes the first row). Since q <= len(rows), the positions are at least one row apart
+    # and no row is picked twice.
     picked = []
     for rows, q in zip(books, quota):
         index = np.linspace(0, len(rows) - 1, q).round().astype(int) if q else []
@@ -174,8 +297,8 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
     """Download BookSum, train the tokenizer if needed, tokenize and save the packed splits.
 
     Skipped when data/meta.json already matches the requested settings and the packed splits
-    and the tokenizer files all exist (unless force=True). The contents of those files are not
-    inspected. Returns the metadata dictionary.
+    and the tokenizer files all exist (unless force=True); the stored metadata is then
+    returned. The contents of the other files are not inspected.
 
     param vocab_size : size of the BPE vocabulary, the single characters of BASE_VOCAB included
     param seq_len    : context length of the models in tokens; every row holds seq_len + 1 ids
@@ -187,50 +310,52 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
     returns the dictionary that is also written to data/meta.json
 
     vocab_size and seq_len have to agree with train.RECIPE: the models size their embedding
-    tables with them, and train.train_model() asserts that the rows it loads match.
+    tables with them, and train.train_model() asserts that the training rows have seq_len + 1
+    ids and that no id reaches its vocab_size.
     """
     meta_path = os.path.join(DATA_DIR, "meta.json")
     settings = dict(vocab_size=vocab_size, seq_len=seq_len, test_rows=test_rows, val_rows=val_rows,
-                    calib_rows=calib_rows, seed=seed)
+                    calib_rows=calib_rows, seed=seed, dataset_revision=BOOKSUM_REVISION,
+                    duplicate_share=DUPLICATE_SHARE)
     vocab_file = os.path.join(TOKENIZER_DIR, "vocab.txt")
-    # everything a later step loads; if one of them is gone, the data are rebuilt instead of
-    # failing later in load_split() or load_tokenizer()
+    # Everything a later step loads with load_split() or load_tokenizer(). The cached result
+    # is used only if all of these files exist; otherwise the data files are rebuilt.
     outputs = [os.path.join(DATA_DIR, f"{name}.npy") for name in ("train", "val", "test", "calib")]
     outputs += [vocab_file, os.path.join(TOKENIZER_DIR, "merges.json")]
     if not force and os.path.exists(meta_path) and all(os.path.exists(p) for p in outputs):
         with open(meta_path) as f:
             meta = json.load(f)
         if meta.get("settings") == settings:
+            verify_checksums()
             return meta
 
-    from datasets import load_dataset   # imported here so the rest of the project does not need it
+    from datasets import load_dataset   # imported here: a run on cached data does not need it
 
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(TOKENIZER_DIR, exist_ok=True)
     print(f"[data] loading {BOOKSUM} (books)")
-    dataset = load_dataset(BOOKSUM, "books")
+    dataset = load_dataset(BOOKSUM, "books", revision=BOOKSUM_REVISION)
     # the train / validation / test partition is the dataset's own; each split becomes a list
     # of (book id, title, cleaned text), one entry per book
     splits = {name: [(b["bid"], b["title"], clean_text(b["text"])) for b in dataset[name]]
               for name in ("train", "validation", "test")}
 
-    # the splits are by book; make sure no book text is shared between them
-    # (a book filed under two ids in two splits would put test text into the training data;
-    # hash(text) is a compact fingerprint of a whole book, so exact copies are found in one
-    # pass, while two different editions of one book would not be recognized)
-    seen = {}
-    for name, books in splits.items():
-        for bid, title, text in books:
-            key = hash(text)
-            if key in seen and seen[key] != name:
-                raise RuntimeError(f"book {title!r} appears in both {seen[key]} and {name}")
-            seen[key] = name
+    # The splits are by book, but one work can be filed under two ids in two splits. Such
+    # held-out books are removed before anything is tokenized, so that no test text is in the
+    # training rows and no training or test text takes part in checkpoint selection.
+    dropped = drop_duplicate_books(splits)
+    for book in dropped:
+        print(f"[data] dropped {book['split']} book {book['title']!r}: {book['share']:.0%} of its "
+              f"long sentences also occur in the {book['shares_text_with']} books")
 
     # ---- tokenizer: Assignment 2 BPE, trained on the training books only
     # (merges learned from validation or test text would let held-out data shape the
-    # vocabulary). It is retrained when forced, when missing, or when the stored vocabulary
-    # has a different size; otherwise the files in tokenizer/ are reused.
-    if force or not os.path.exists(vocab_file) or _count_lines(vocab_file) != vocab_size:
+    # vocabulary). It is retrained when forced, when vocab.txt or merges.json is missing, or
+    # when vocab.txt has a different number of lines than vocab_size; otherwise the files in
+    # tokenizer/ are reused.
+    merges_file = os.path.join(TOKENIZER_DIR, "merges.json")
+    if force or not os.path.exists(vocab_file) or not os.path.exists(merges_file) \
+            or _count_lines(vocab_file) != vocab_size:
         # the trainer reads a text file line by line: one book per line, in a temporary file
         train_txt = os.path.join(DATA_DIR, "train.txt")
         with open(train_txt, "w", encoding="utf-8") as f:
@@ -245,7 +370,7 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
     # embedding table and output layer with vocab_size, so a shortfall must not go unnoticed
     assert len(tokenizer.vocab) == vocab_size
 
-    # ---- tokenize every book and cut it into rows (rows never straddle two books)
+    # ---- tokenize every book and cut it into rows
     # pack_rows() is applied to one book at a time: no window joins the end of one book to
     # the start of the next, and the rows stay grouped by book for spread_subset().
     row_len = seq_len + 1                # seq_len inputs + 1, so the last input has a target
@@ -267,7 +392,8 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
               f"({time.time() - t0:.0f}s)")
 
     # training uses every row; validation and test use fixed, evenly spread subsets, because
-    # they are evaluated over and over (see the module docstring)
+    # they are evaluated over and over (see the module docstring). The subsets have val_rows
+    # and test_rows rows unless the split holds fewer.
     train = np.concatenate(packed["train"])                           # (n_train_rows, row_len)
     val, val_quota = spread_subset(packed["validation"], val_rows)    # (val_rows, row_len)
     test, test_quota = spread_subset(packed["test"], test_rows)       # (test_rows, row_len)
@@ -287,7 +413,8 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
     # *_predicted_tokens = rows * seq_len. The settings stored here are what the cache check
     # at the top of this function compares against.
     meta = dict(
-        settings=settings, dataset=BOOKSUM, config="books", splits=stats,
+        settings=settings, dataset=BOOKSUM, dataset_revision=BOOKSUM_REVISION, config="books",
+        dropped_books=dropped, splits=stats,
         train_rows=int(len(train)), train_tokens=int(train.size),
         val_rows=int(len(val)), val_predicted_tokens=int(len(val) * seq_len), val_rows_per_book=val_quota,
         test_rows=int(len(test)), test_predicted_tokens=int(len(test) * seq_len), test_rows_per_book=test_quota,
@@ -297,16 +424,17 @@ def prepare_booksum(vocab_size=2000, seq_len=256, test_rows=1400, val_rows=800, 
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
     print(f"[data] train {train.shape}, val {val.shape}, test {test.shape}, calib {calib.shape}")
+    verify_checksums()
     return meta
 
 
 def prepare_wikitext2(split="test", seq_len=1024, max_rows=None):
     """WikiText-2 (Merity et al., 2017) tokenized with GPT-2's own tokenizer, for E6.
 
-    Follows the usual recipe: the raw lines of the split are joined with blank lines, tokenized
-    as one stream and cut into non-overlapping windows of the model's context length (1024
-    inputs plus one extra token so that every input has a target). The test split is the
-    held-out set; the first `max_rows` windows of the train split serve as calibration data.
+    The raw lines of the split are joined with blank lines, tokenized as one stream and cut
+    into non-overlapping windows of the model's context length (1024 inputs plus one extra
+    token so that every input has a target); the partial last window is dropped. E6 scores
+    the test split and takes its calibration windows from the start of the train split.
     Cached in data/wikitext2_<split>_<seq_len>.npy.
 
     param split    : split name of the Hugging Face dataset; E6 uses "test" and "train"
@@ -334,8 +462,9 @@ def prepare_wikitext2(split="test", seq_len=1024, max_rows=None):
     if split != "test":
         lines = lines[:4000]                       # far more than calibration needs
     tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
-    # one call on the whole text: the stream is far longer than GPT-2's context, which is
-    # intended here because it is cut into windows right below
+    # One call on the whole text. The stream is far longer than GPT-2's context, which is
+    # intended because it is cut into windows right below; verbose=False silences the
+    # tokenizer's warning about that length.
     ids = tokenizer("\n\n".join(lines), verbose=False)["input_ids"]
     # same packing as pack_rows(), with int32 as the storage type
     row_len = seq_len + 1
@@ -358,3 +487,9 @@ def load_split(name):
 if __name__ == "__main__":
     # force=True: `python data.py` rebuilds the tokenizer and every file, cache or not
     prepare_booksum(force=True)
+    if "--freeze" in sys.argv:
+        # for the authors, after the data were rebuilt on purpose: record the new fingerprints
+        # as the reference that every later run is compared with
+        with open(CHECKSUM_FILE, "w") as f:
+            json.dump(data_checksums(), f, indent=2)
+        print(f"[data] wrote {CHECKSUM_FILE}")

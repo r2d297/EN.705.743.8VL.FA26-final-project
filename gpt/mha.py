@@ -21,10 +21,10 @@ class CustomMHA(torch.nn.Module):
     masked so that position i only attends to positions j <= i, softmaxed, applied to V and
     passed through the output projection W_o. There are no bias terms.
 
-    The only change from the assignment version is `pre_o`, a parameter-free Identity that the
-    concatenated head outputs pass through right before W_o. It does nothing in forward; it
-    exists so that the calibration code (quant/calibrate.py) can attach a forward pre-hook to
-    it and observe the input of W_o, which is otherwise internal to this module.
+    `pre_o` was added for this project: a parameter-free Identity that the concatenated head
+    outputs pass through right before W_o. It does nothing in forward; it exists so that the
+    calibration code (quant/calibrate.py) can attach a forward pre-hook to it and observe the
+    input of W_o, which is otherwise internal to this module.
     """
 
     def __init__(self, d_model, n_heads):
@@ -41,11 +41,10 @@ class CustomMHA(torch.nn.Module):
         self.d_head = d_model // n_heads
 
         # Both are stored the way torch.nn.Linear stores its weight, (out_features, in_features),
-        # so they are applied as x @ W.T. Rows [0,D) of W_qkv produce Q, rows [D,2D) produce K
-        # and rows [2D,3D) produce V.
-        # One combined (3D, D) matrix computes Q, K and V with a single product. It is also
-        # quantized as one matrix: with a per-tensor scale the Q, K and V rows share one scale,
-        # with per-channel scales each of the 3D rows has its own.
+        # so they are applied as x @ W.T. W_qkv is one (3D, D) matrix that computes Q, K and V
+        # in a single product: rows [0,D) produce Q, rows [D,2D) K and rows [2D,3D) V. It is
+        # also quantized as one matrix: a per-tensor scale is shared by the Q, K and V rows,
+        # while per-channel scales give each of the 3D rows its own.
         self.W_qkv = torch.nn.Parameter(torch.empty(3 * d_model, d_model))
         self.W_o = torch.nn.Parameter(torch.empty(d_model, d_model))
         # Xavier (Glorot) uniform initialization chooses the range from fan-in + fan-out, so
@@ -70,30 +69,27 @@ class CustomMHA(torch.nn.Module):
         B, S, D = x.shape
         h, d = self.n_heads, self.d_head
 
-        # queries Q, keys K, values V, each of shape (B, S, D)
+        # one product for queries, keys and values; split(D) cuts the last axis into three
+        # (B, S, D) pieces, in the row order of W_qkv
         qkv = x @ self.W_qkv.T                       # (B, S, 3D)
-        # split(D) cuts the last axis into three pieces of length D, in the row order of W_qkv
         Q, K, V = qkv.split(D, dim=-1)
 
         # (B,S,D) -> (B,S,h,d) splits each token's vector into h pieces; the transpose then moves
         # the head axis in front of the sequence axis so every head attends independently.
-        # Q, K and V all end up as (B, h, S, d).
-        Q = Q.reshape(B, S, h, d).transpose(1, 2)    # (B, h, S, d)
+        Q = Q.reshape(B, S, h, d).transpose(1, 2)    # (B, h, S, d), likewise K and V
         K = K.reshape(B, S, h, d).transpose(1, 2)
         V = V.reshape(B, S, h, d).transpose(1, 2)
 
-        # scaled dot-product scores; each head works on vectors of length d = D/h.
-        # scores[b, k, i, j] is the dot product of query i with key j in head k. Dividing by
-        # sqrt(d) keeps the spread of the scores independent of the head size, so the softmax
-        # does not saturate when d is large.
+        # scores[b, k, i, j] is the dot product of query i with key j in head k, divided by
+        # sqrt(d). The scaling keeps the spread of the scores independent of the head size, so
+        # the softmax does not saturate when d is large.
         scores = Q @ K.transpose(-2, -1) / math.sqrt(d)   # (B, h, S, S)
 
-        # causal mask: mask[i, j] is True when key j is at or before query i. Future positions
-        # get -inf (not 0) so that they are exactly 0 after the softmax.
-        # The (S, S) mask broadcasts over the batch and head axes. Every row keeps its diagonal
-        # entry, so no row is entirely -inf. The mask is rebuilt for the current S on each call
-        # instead of being registered as a buffer; it therefore never enters the state_dict,
-        # which is what the storage accounting (quant.convert.storage_report) counts.
+        # causal mask: mask[i, j] is True when key j is at or before query i; the (S, S) mask
+        # broadcasts over the batch and head axes. Future positions get -inf (not 0) so that
+        # they are exactly 0 after the softmax; every row keeps its diagonal entry, so no row is
+        # entirely -inf. The mask is rebuilt on each call instead of being registered as a
+        # buffer, so it never enters the state_dict that quant.convert.storage_report counts.
         mask = torch.tril(torch.ones(S, S, dtype=torch.bool, device=x.device))
         scores = scores.masked_fill(~mask, float("-inf"))
         # softmax over the key axis: row i becomes a probability distribution over keys j <= i

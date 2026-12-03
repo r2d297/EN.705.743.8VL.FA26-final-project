@@ -10,8 +10,9 @@ train.py trains a GPTModel in FP32 and saves the checkpoint with the lowest vali
 experiments.py loads it back as the FP32 reference. quant/convert.py then deep-copies the
 loaded model and replaces modules by attribute name (token_embedding, position_embedding,
 layers[i].mha, layers[i].fc1, layers[i].fc2, output), and quant/calibrate.py attaches hooks to
-the same attributes. These names are therefore the interface between the model and the
-quantizer. LayerNorm parameters and biases are never quantized.
+layers[i].mha, its pre_o, layers[i].fc1, layers[i].fc2 and output. These names are therefore
+the interface between the model and the quantizer. LayerNorm parameters and biases are never
+quantized.
 
 Shape symbols used in the comments: B batch size, S sequence length, D d_model, V vocab_size.
 """
@@ -68,19 +69,20 @@ class TransformerDecoderBlock(torch.nn.Module):
 
 class GPTModel(torch.nn.Module):
     """The GPT from Assignment 4: token + position embeddings, a stack of pre-norm decoder
-    blocks, a final LayerNorm and a linear output head that produces one logit per token.
+    blocks, a final LayerNorm and a linear output head with one logit per vocabulary entry.
 
     Shapes through the forward pass:
         token ids                    (B, S)     integers in [0, V)
         token + position embedding   (B, S, D)  the initial residual stream
         each block                   (B, S, D)  adds its attention and MLP outputs to the stream
-        final LayerNorm, output head (B, S, V)  logits
+        final LayerNorm              (B, S, D)
+        output head                  (B, S, V)  logits
 
     Because the attention is causal, the logits at position t depend only on tokens 0..t; they
     are the model's prediction for token t + 1.
 
-    The output head has its own weight matrix; it is not tied to the token embedding as in
-    GPT-2. This is why "token_embedding" and "output_head" are separate components in
+    The output head has its own weight matrix: unlike in GPT-2, it is not tied to the token
+    embedding. This is why "token_embedding" and "output_head" are separate components in
     quant/convert.py and can be quantized independently of each other.
     """
 
@@ -97,7 +99,7 @@ class GPTModel(torch.nn.Module):
         # kept so a checkpoint can rebuild the same architecture (see save_checkpoint)
         self.config = dict(d_model=d_model, n_heads=n_heads, layers=layers,
                            vocab_size=vocab_size, max_seq_len=max_seq_len, dropout=dropout)
-        # also read by the generation loops in evaluate.py, which crop the context to this length
+        # checked in forward; the generation loops in evaluate.py crop their context to it
         self.max_seq_len = max_seq_len
 
         # Two lookup tables with rows of length D: one row per token id and one row per
@@ -128,9 +130,8 @@ class GPTModel(torch.nn.Module):
         if S > self.max_seq_len:
             raise ValueError(f"sequence length {S} exceeds max_seq_len={self.max_seq_len}")
 
-        # position indices 0..S-1, shape (S,). Their embeddings have shape (S, D) and broadcast
-        # over the batch axis when added to the (B, S, D) token embeddings: every sequence in
-        # the batch gets the same position vectors.
+        # position indices 0..S-1, shape (S,). Their (S, D) embeddings broadcast over the batch
+        # axis when added to the (B, S, D) token embeddings.
         positions = torch.arange(S, device=x.device)
         h = self.token_embedding(x) + self.position_embedding(positions)   # (B, S, D)
         for layer in self.layers:
@@ -140,12 +141,13 @@ class GPTModel(torch.nn.Module):
 
 def save_checkpoint(model, path, **extra):
     """Save the weights together with the constructor arguments needed to rebuild the model.
-    `extra` (e.g. validation loss, training step) is stored alongside for bookkeeping.
 
     param model : a GPTModel; its `config` and its state_dict are written
     param path : the file to write (train.py uses checkpoints/gpt_<size>.pt)
-    param extra : keyword arguments stored as additional entries of the same dictionary;
-        load_checkpoint does not read them
+    param extra : bookkeeping (train.py passes size, step, val_loss and tokens_seen), stored as
+        additional entries of the same dictionary; load_checkpoint does not read them. The
+        file is loaded with weights_only=True, so the values must be plain Python types or
+        tensors.
 
     Storing the constructor arguments next to the weights makes the file self-describing: the
     three model sizes of the study are loaded by the same code without knowing their
@@ -157,9 +159,9 @@ def save_checkpoint(model, path, **extra):
 def load_checkpoint(path, device="cpu"):
     """Rebuild a GPTModel from a file written by save_checkpoint. Returns the model in eval mode.
 
-    param path : a checkpoint file written by save_checkpoint
+    param path : the checkpoint file
     param device : the device the returned model is moved to
-    returns : the FP32 GPTModel with the saved weights, in eval mode (dropout disabled)
+    returns : the FP32 GPTModel with the saved weights; eval mode disables its dropout
     """
     # map_location="cpu": the tensors are first restored on the CPU whatever device they were
     # saved from, so a checkpoint trained on a GPU also loads on a machine without one.
