@@ -1,0 +1,7 @@
+# Tested with Python 3.12 on macOS (Apple M4 Max, MPS) with the versions below.
+torch==2.15.0
+numpy==2.5.5
+matplotlib==3.11.2
+datasets==5.2.0        # downloads BookSum and WikiText-2 from the Hugging Face Hub
+transformers==5.24.1   # E6 only: loads the pretrained GPT-2 weights and tokenizer
+pytest==9.2.0          # unit tests
