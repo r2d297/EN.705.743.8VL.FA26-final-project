@@ -1,6 +1,9 @@
 # Course hand-outs and other students' sample reports: not ours to publish
 final_project要求_samples/
 
+# The graded proposal is submitted on Canvas, not part of the implementation
+proposal/
+
 # Python
 __pycache__/
 *.py[cod]
