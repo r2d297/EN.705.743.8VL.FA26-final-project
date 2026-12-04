@@ -30,7 +30,9 @@ they have to be independent of. The dataset snapshot is pinned (BOOKSUM_REVISION
 Non-overlapping windows. A book is cut into consecutive rows that share no token, so every
 token is a prediction target at most once. The mean loss is then an average over distinct
 tokens, one pass over the rows presents each token once, and the windows are separate samples
-that evaluate.relative_ppl_interval() can resample in its bootstrap. The price is that the
+that evaluate.relative_ppl_interval() can resample in its bootstrap. (Windows of one book are
+still related to each other; evaluate.relative_ppl_book_interval() resamples whole books and
+uses book_of_row() to know which window belongs to which book.) The price is that the
 first positions of a window are predicted from very little context; this is the same for the
 FP32 model and for every quantized model, which are always scored on the same windows.
 
@@ -47,8 +49,8 @@ Who uses this module:
     main.py          prepare_booksum(), before training and the experiments
     train.py         load_split("train") and load_split("val"); prepare_booksum() when run
                      as a script
-    experiments.py   load_split("test"), load_split("val"), load_split("calib") and
-                     load_tokenizer() in Context;
+    experiments.py   load_split("test"), load_split("val"), load_split("calib"),
+                     book_of_row("test") and load_tokenizer() in Context;
                      prepare_wikitext2() in E6
 
 Run directly to (re)build everything:   python data.py
@@ -482,6 +484,30 @@ def load_split(name):
     have run before (np.load raises FileNotFoundError otherwise)
     """
     return np.load(os.path.join(DATA_DIR, f"{name}.npy"))
+
+
+def book_index(rows_per_book):
+    """The book number of every row of a subset made by spread_subset().
+
+    param rows_per_book : the quota list returned by spread_subset(): how many rows each book
+                          contributed. The rows of the subset are stored book after book.
+    returns an int array (sum(rows_per_book),): entry r is the position (0, 1, ...) of the book
+    that row r was cut from, e.g. [2, 1] -> [0, 0, 1].
+    """
+    return np.repeat(np.arange(len(rows_per_book)), rows_per_book)
+
+
+def book_of_row(name):
+    """Which book each row of the packed "val" or "test" split comes from.
+
+    param name : "val" or "test" (the two subsets built by spread_subset; the training rows
+                 are not tracked by book)
+    returns an int array (n_rows,) of book positions, aligned with load_split(name). The
+    quotas are read from data/meta.json, which prepare_booksum() writes together with the
+    rows, so the two always describe the same subset.
+    """
+    with open(os.path.join(DATA_DIR, "meta.json")) as f:
+        return book_index(json.load(f)[f"{name}_rows_per_book"])
 
 
 if __name__ == "__main__":

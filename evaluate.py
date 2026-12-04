@@ -2,7 +2,9 @@
 
     evaluate()                 held-out perplexity, plus agreement with the FP32 model
                                (top-1 match rate and KL divergence) on the same tokens
-    relative_ppl_interval()    paired bootstrap interval for the relative perplexity change
+    relative_ppl_interval()    paired bootstrap interval for the relative perplexity change,
+                               test windows resampled
+    relative_ppl_book_interval()  the same interval with whole test books resampled
     generate_greedy()          the deterministic generation loop behind the two runtime metrics
     generation_speed()         tokens per second while generating from a fixed prompt
     peak_inference_memory()    peak allocated tensor memory while generating
@@ -10,7 +12,9 @@
 
 How it fits into the project: experiments.py is the only caller. Every result row of E1-E6
 comes from evaluate() followed by relative_ppl_interval() (experiments.quality_row for our own
-models, the same two calls inline for GPT-2 in E6). generation_speed() is used in E1 and E5,
+models, the same two calls inline for GPT-2 in E6). quality_row() also calls
+relative_ppl_book_interval(); E6 does not, because its test text is not divided into books.
+generation_speed() is used in E1 and E5,
 peak_inference_memory() and sample_text() in E1 only. The stored size of a model, the other
 quantity the study reports, is not measured here: quant.storage_report() counts it, and
 peak_inference_memory() takes its static part from that count.
@@ -141,7 +145,7 @@ def relative_ppl_interval(nll_model, nll_reference, tokens_per_window, n_boot=20
     independent draws would make the interval too narrow. Whole windows are also the unit the
     test set is built from (data.spread_subset). The interval therefore describes the variation
     between windows of the test books only; it does not cover other books or another training
-    run.
+    run. relative_ppl_book_interval() is the companion that resamples whole books.
 
     param nll_model         : float array (n_windows,), summed NLL in nats of each window for
                               the model under test (evaluate()["nll_per_window"])
@@ -167,6 +171,58 @@ def relative_ppl_interval(nll_model, nll_reference, tokens_per_window, n_boot=20
     boot = np.expm1(diff[index].mean(axis=1))
     low, high = np.percentile(boot, [2.5, 97.5])
     return float(np.expm1(diff.mean())), float(low), float(high)
+
+
+def relative_ppl_book_interval(nll_model, nll_reference, tokens_per_window, book_of_window,
+                               n_boot=100_000, seed=0):
+    """95% bootstrap interval of PPL_model / PPL_reference - 1 with whole books resampled.
+
+    A sensitivity check for relative_ppl_interval(). That function treats the test windows as
+    independent draws. Windows cut from one book are not: they share an author, a vocabulary
+    and a style, and the cost of quantization differs from book to book. Here the unit that is
+    drawn with replacement is the book, and a drawn book brings all of its windows along
+    (a cluster bootstrap). The interval then also contains the book-to-book variation and
+    answers a wider question: how far could the change move if the test set held other books
+    of this kind?
+
+    What it still does not cover: both models are fixed, so the variation between training
+    runs is not in it, and the test books are a small sample (17 in the full run), which makes
+    a percentile interval rough and, if anything, too narrow. The point estimate is the one
+    returned by relative_ppl_interval(); only the interval differs.
+
+    How a replicate is computed: for the drawn books, the summed NLL difference over all their
+    windows is divided by the number of tokens in those windows. Books contribute different
+    numbers of windows, so this ratio of sums is used and not the mean of per-book averages;
+    it is the same token-level average as the point estimate, taken over the drawn books.
+
+    param nll_model         : float array (n_windows,), summed NLL in nats of each window for
+                              the model under test (evaluate()["nll_per_window"])
+    param nll_reference     : the same for the FP32 model: same windows, same order
+    param tokens_per_window : predicted tokens per window (seq_len), the same for every window
+    param book_of_window    : array (n_windows,), an identifier of the book each window was cut
+                              from (data.book_of_row); any values, equal means same book
+    param n_boot            : number of bootstrap resamples. Far more than for the window
+                              interval: with few books the end points of the interval still
+                              move in the second printed decimal at 2,000 resamples (measured
+                              on the baseline), and a resample costs almost nothing here,
+                              because it draws n_books numbers and not n_windows
+    param seed              : seed of the resampling; fixed, so a rerun gives the same interval
+
+    returns (low, high): the 2.5th and 97.5th percentiles of the resampled estimates, as
+    fractions like the values of relative_ppl_interval().
+    """
+    # `inverse` numbers the books 0 .. n_books - 1 in the order of np.unique, (n_windows,)
+    books, inverse = np.unique(np.asarray(book_of_window), return_inverse=True)
+    # per book: the summed NLL difference of its windows, and how many windows it has
+    diff_per_book = np.bincount(inverse, weights=np.asarray(nll_model) - np.asarray(nll_reference))
+    windows_per_book = np.bincount(inverse)
+    rng = np.random.default_rng(seed)
+    # one row = one replicate: n_books book numbers drawn with replacement, (n_boot, n_books)
+    index = rng.integers(0, len(books), size=(n_boot, len(books)))
+    # NLL difference per token over the drawn books, (n_boot,), then exp(x) - 1 as above
+    per_token = diff_per_book[index].sum(axis=1) / (windows_per_book[index].sum(axis=1) * tokens_per_window)
+    low, high = np.percentile(np.expm1(per_token), [2.5, 97.5])
+    return float(low), float(high)
 
 
 # ------------------------------------------------------------------------------ generation

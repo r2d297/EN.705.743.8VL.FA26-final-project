@@ -8,6 +8,7 @@ checked here: held-out books that duplicate another split are removed, windows n
 and the evaluation subset covers every book.
 """
 
+import json
 import os
 import sys
 
@@ -116,3 +117,33 @@ def test_spread_subset_covers_every_book():
     # same input, same subset
     again, quota_again = data.spread_subset(books, 12)
     assert np.array_equal(rows, again) and quota == quota_again
+
+
+def test_book_index_follows_the_quotas_of_the_subset():
+    """Every row of an evaluation subset is labelled with the book it was cut from.
+
+    spread_subset() stores the rows book after book and returns how many each book gave. The
+    book-level bootstrap interval resamples whole books, so a wrong label would move windows
+    between books without any error.
+    """
+    books = [np.full((n, 5), i, dtype=np.uint16) for i, n in enumerate((10, 3, 50))]
+    rows, quota = data.spread_subset(books, 12)
+    labels = data.book_index(quota)
+    assert labels.shape == (12,)
+    # in this synthetic corpus every token of book i is the number i
+    assert labels.tolist() == rows[:, 0].tolist()
+    assert data.book_index([2, 1]).tolist() == [0, 0, 1]
+
+
+def test_book_of_row_reads_the_quotas_of_the_named_split(tmp_path, monkeypatch):
+    """book_of_row() labels the rows of a split from that split's own quotas in meta.json.
+
+    This is the function experiments.Context calls. The quotas are used in the stored order:
+    sorting them, or reading those of the other split, would still label the right number of
+    rows and so go unnoticed in a run.
+    """
+    monkeypatch.setattr(data, "DATA_DIR", str(tmp_path))
+    with open(tmp_path / "meta.json", "w") as f:
+        json.dump(dict(val_rows_per_book=[1, 2], test_rows_per_book=[2, 1]), f)
+    assert data.book_of_row("test").tolist() == [0, 0, 1]
+    assert data.book_of_row("val").tolist() == [0, 1, 1]

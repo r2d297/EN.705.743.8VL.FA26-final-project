@@ -52,7 +52,8 @@ import numpy as np
 import torch
 
 import data
-from evaluate import (evaluate, generation_speed, peak_inference_memory, relative_ppl_interval,
+from evaluate import (evaluate, generation_speed, peak_inference_memory,
+                      relative_ppl_book_interval, relative_ppl_interval,
                       sample_text)
 from gpt import load_checkpoint
 from quant import COMPONENTS, QuantSpec, quantize_model, storage_report
@@ -111,7 +112,9 @@ SAMPLE_PROMPTS = [
 #   quality, on the held-out windows
 #     ppl, ppl_fp32     perplexity of the quantized model and of its FP32 original
 #     rel_ppl           ppl / ppl_fp32 - 1, the relative perplexity change
-#     rel_ppl_lo, _hi   95% paired bootstrap interval of rel_ppl
+#     rel_ppl_lo, _hi   95% paired bootstrap interval of rel_ppl, test windows resampled
+#     rel_ppl_book_lo, _hi  the same interval with whole test books resampled (E1-E5; empty
+#                       in E6, whose test text is not divided into books)
 #     top1_agreement    fraction of positions where the most likely next token is the same as
 #                       the FP32 model's
 #     kl                mean KL(FP32 || quantized) per position, in nats
@@ -139,7 +142,8 @@ SAMPLE_PROMPTS = [
 FIELDS = [
     "experiment", "model", "config", "precision", "granularity", "group_size", "components",
     "protect_mode", "protect_fraction", "seed",
-    "ppl", "ppl_fp32", "rel_ppl", "rel_ppl_lo", "rel_ppl_hi", "top1_agreement", "kl",
+    "ppl", "ppl_fp32", "rel_ppl", "rel_ppl_lo", "rel_ppl_hi", "rel_ppl_book_lo", "rel_ppl_book_hi",
+    "top1_agreement", "kl",
     "storage_mb", "compression", "bits_per_weight", "scales_mb", "protected_mb", "quantized_weights",
     "peak_mem_mb", "transient_mem_mb", "tok_s_cpu", "tok_s_gpu", "eval_tokens",
 ]
@@ -161,6 +165,8 @@ class Context:
         test_rows   uint16 array (n_windows, seq_len + 1) of held-out token ids; one row is one
                     non-overlapping window: its first seq_len tokens are the inputs and its
                     last seq_len tokens the targets
+        test_books  int array (n_windows,): the position of the book each test window was cut
+                    from, aligned with test_rows; the unit of the book-level bootstrap interval
         val_rows    uint16 array of the same row length, from the validation books; used when
                     an experiment has to choose something (E3 picks the component of its
                     mixed-precision follow-up), so that no choice is made on the test rows
@@ -187,10 +193,12 @@ class Context:
         self.out_dir = out_dir
         self.quick = quick
         self.test_rows = data.load_split("test")
+        self.test_books = data.book_of_row("test")
         self.calib_rows = data.load_split("calib")
         self.val_rows = data.load_split("val")
         if quick:                                    # smoke test: every 20th test window
             self.test_rows = self.test_rows[::20]
+            self.test_books = self.test_books[::20]      # stays aligned with the rows
             self.val_rows = self.val_rows[::20]
         # a row holds seq_len inputs and one extra token, so that every input has a target
         self.seq_len = self.test_rows.shape[1] - 1
@@ -281,6 +289,11 @@ def quality_row(ctx, experiment, model_name, qmodel, config, **fields):
     # so the difficulty of each window cancels in the difference and the bootstrap interval
     # covers only the change that quantization causes.
     rel, low, high = relative_ppl_interval(res["nll_per_window"], base["nll_per_window"], ctx.seq_len)
+    # The same comparison with whole books as the resampling unit. Windows of one book are not
+    # independent, so this interval is usually wider; it is reported next to the first one as a
+    # sensitivity check (see evaluate.relative_ppl_book_interval for what it covers).
+    book_low, book_high = relative_ppl_book_interval(res["nll_per_window"], base["nll_per_window"],
+                                                     ctx.seq_len, ctx.test_books)
     # Bytes of everything in the state_dict. Scales, biases and LayerNorm parameters are
     # counted, so `compression` is the ratio for the whole stored model and not the nominal
     # 32 / bits of the quantized weights alone.
@@ -288,6 +301,7 @@ def quality_row(ctx, experiment, model_name, qmodel, config, **fields):
     row = dict(
         experiment=experiment, model=model_name, config=config,
         ppl=res["ppl"], ppl_fp32=base["ppl"], rel_ppl=rel, rel_ppl_lo=low, rel_ppl_hi=high,
+        rel_ppl_book_lo=book_low, rel_ppl_book_hi=book_high,
         top1_agreement=res["top1_agreement"], kl=res["kl"],
         storage_mb=store["total_bytes"] / 1e6,
         compression=store_fp32["total_bytes"] / store["total_bytes"],
