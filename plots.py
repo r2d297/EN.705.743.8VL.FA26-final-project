@@ -644,10 +644,11 @@ def _labelled_points(ax, points, color, marker, label, line=True, first_marker=T
 def fig_size_quality(rows, out_dir):
     """E1-E4 on one pair of axes: stored size against perplexity change, for the baseline model.
 
-    The other figures each vary one thing. This one puts every way of storing the baseline
-    model on the two axes a user of the model trades against each other, bytes on disk and
-    loss of quality, so that configurations of different experiments can be compared directly.
-    Lower and further left is better.
+    The other figures each vary one thing. This one puts configurations of different
+    experiments on the two axes a user of the model trades against each other, bytes on disk
+    and loss of quality, so that they can be compared directly. Lower and further left is
+    better. Not every row of E1-E4 is drawn: the models of E3 with a single component in INT4
+    and the weight-norm and random selections of E4 are left out.
 
     Left panel: the formats that treat every weight matrix alike (FP32 and FP16 from E1, the
     five scale granularities of E2 at INT8 and at INT4). Size is on a log axis because the
@@ -657,7 +658,7 @@ def fig_size_quality(rows, out_dir):
 
     Right panel, linear axes: the three ways we tried of spending storage beyond INT4 with
     per-channel scales. All three start from that configuration (the first point of the
-    "finer scales" line): more scales (E2: groups of 128, 64, 32 weights), input channels kept
+    "finer scales" line, which is also the 0% row of E4): more scales (E2: groups of 128, 64, 32 weights), input channels kept
     in FP16 (E4, channels chosen by calibration activation), and one component stored in INT8
     (the mixed-precision follow-up of E3). INT4 with one scale per tensor is not in this
     panel: its loss is several times larger and would flatten everything else; it is in the
@@ -697,7 +698,7 @@ def fig_size_quality(rows, out_dir):
     # one label per sweep, at its coarsest granularity: the first point of the line
     if sweep["int8"]:
         r = sweep["int8"][0]
-        left.annotate("INT8, five\nscale granularities", (r["storage_mb"], pct(r["rel_ppl"])), xytext=(0, 8),
+        left.annotate("INT8, all\nscale granularities", (r["storage_mb"], pct(r["rel_ppl"])), xytext=(0, 8),
                       textcoords="offset points", ha="center", va="bottom", fontsize=6.8, color=INK,
                       linespacing=1.15)
     if sweep["int4"]:
@@ -710,8 +711,9 @@ def fig_size_quality(rows, out_dir):
     # sizes halve from one format to the next: label the axis at powers of two, as plain numbers
     left.set_xticks([2, 4, 8, 16], ["2", "4", "8", "16"])
     left.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
-    lowest = min([0.0] + [pct(r["rel_ppl"]) for r in e2])
-    # headroom above the highest point for its label; the lower limit as in fig_model_size
+    # Headroom above the highest point for its label. The lower limit is that of
+    # fig_model_size, over every value drawn in this panel: the lines and the single points.
+    lowest = min([0.0] + [y for line in left.get_lines() for y in line.get_ydata()])
     left.set_ylim(min(-0.004, 2 * lowest), left.get_ylim()[1] * 3)
     left.set_xlim(1.75, 24)
     left.set_xlabel("stored size (MB, log scale)")
@@ -737,11 +739,15 @@ def fig_size_quality(rows, out_dir):
     if protected:
         x, y, text, _, _ = protected[-1]
         protected[-1] = (x, y, f"{text} of input channels\n{y:+.2f}%", (0, 13), "center")
-    # The protected-channel line starts where the scale line starts: the same model, with 0% of
-    # its channels protected. That point keeps the marker of the scale line.
-    shared_start = bool(protected and scales)
-    if shared_start:
-        protected.insert(0, scales[0][:2] + ("", (0, 0), "center"))
+    # The protected-channel line starts at E4's own row with 0% of the channels protected. That
+    # is the INT4 per-channel model, the first point of the scale line, which already has a
+    # marker and a label there; the 0% point is drawn without either when the two coincide.
+    unprotected = select(rows, experiment="E4", protect_mode="none")
+    shared_start = False
+    if protected and unprotected:
+        start = (unprotected[0]["storage_mb"], pct(unprotected[0]["rel_ppl"]))
+        shared_start = bool(scales) and np.allclose(start, scales[0][:2])
+        protected.insert(0, start + ("" if shared_start else "0%", (0, 9), "center"))
     mixed = [(r["storage_mb"], pct(r["rel_ppl"]),
               f"{r['components'].split(':')[1]} in INT8\n{pct(r['rel_ppl']):+.2f}%", (8, 0), "left")
              for r in select(rows, experiment="E3", precision="mixed")]
@@ -757,8 +763,12 @@ def fig_size_quality(rows, out_dir):
         x_span, y_span = max(xs) - min(xs) or 1.0, max(ys) - min(ys) or 1.0
         right.set_xlim(min(xs) - 0.12 * x_span, max(xs) + 0.30 * x_span)
         right.set_ylim(min(ys) - 0.32 * y_span, max(ys) + 0.20 * y_span)
-        # the same region as a dotted box in the left panel
+        # The same region as a dotted box in the left panel. The left panel is extended where
+        # needed so that it contains the whole box (the lower margin of the right panel can
+        # reach below 0 when the losses are small).
         (x0, x1), (y0, y1) = right.get_xlim(), right.get_ylim()
+        low, high = left.get_ylim()
+        left.set_ylim(min(low, 1.5 * y0 if y0 < 0 else y0), max(high, 1.5 * y1))
         left.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=MUTED, linewidth=0.8,
                                      linestyle=":", zorder=3))
         left.annotate("right panel", (x1, np.sqrt(y0 * y1) if y0 > 0 else y1), xytext=(5, 0),
