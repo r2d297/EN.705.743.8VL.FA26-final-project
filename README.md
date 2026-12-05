@@ -5,11 +5,11 @@ Language Models (Johns Hopkins University, Fall 2026).
 
 Team: Lihua He, Alex Wang
 
-We take the GPT built in the course assignments, train it in FP32, and then store its weights
-in fewer bits (FP16, INT8, INT4) **without any retraining**. The quantizer is written by hand
-in PyTorch: no `torch.ao.quantization`, no `bitsandbytes`. Five experiments measure what each
-format costs in language-modeling quality and what it buys in storage, memory and speed; a
-sixth, optional one applies the same quantizer to the pretrained GPT-2.
+We trained the GPT from our course assignments in FP32 and implemented weight quantization
+in PyTorch. The quantized models store weights as FP16, INT8 or INT4 and receive no further
+training. E1-E5 compare quality and storage, with speed and memory measurements where
+specified below. The optional E6 applies the quantizer to pretrained GPT-2. We use our own
+quantization code rather than `torch.ao.quantization` or `bitsandbytes`.
 
 **Contents:** [Quick start](#quick-start) · [Results](#results) · [Baseline and evaluation settings](#baseline-and-evaluation-settings) · [Experiments](#experiments) · [What the code produces](#what-the-code-produces) · [How the quantizer works](#how-the-quantizer-works) · [Layout](#layout) · [Data and models](#data-and-models) · [Reproducibility notes](#reproducibility-notes)
 
@@ -48,7 +48,7 @@ with the MPS backend.
 | `python main.py --only e1 e2` | rerun some experiments; their rows replace the old ones in the CSV. Needs the device that produced the kept rows: on another device the run stops and asks for a full run |
 | `python main.py --skip e5` | leave experiments out |
 | `python main.py --retrain` | retrain the FP32 models first (replacing `checkpoints/`), then run the experiments. Refused, before anything is trained, if the CSV would keep rows of a retrained model (for example together with `--only e1`) |
-| `python main.py --quick` | smoke test: trains three tiny throw-away models, evaluates a slice of the test set, writes to `results_quick/` (never touches `checkpoints/` or `results/`) |
+| `python main.py --quick` | smoke test: briefly trains throw-away copies of the three models (2M tokens each instead of 100M; later `--quick` runs reuse them), evaluates a slice of the test set, writes to `results_quick/` (never touches `checkpoints/` or `results/`) |
 | `python main.py --figures-only` | redraw figures and tables from the existing `results/results.csv` |
 | `python main.py --device cpu` | force a device (default: CUDA, then Apple MPS, then CPU) |
 | `python train.py medium` | train a single model size; replaces its file in `checkpoints/` without the check of `main.py`, so run `python main.py` afterwards |
@@ -56,19 +56,18 @@ with the MPS backend.
 
 ## Results
 
-All numbers below come from the committed run (`python main.py` on an Apple M4 Max). The
-tables are copied from [results/summary.md](results/summary.md); the raw rows are in
-[results/results.csv](results/results.csv). A few numbers are derived from those rows or read
-from the baseline checkpoint, and say so where they appear. "Change vs FP32" is `PPL_quantized / PPL_FP32 - 1`
+The tables below come from the committed run (`python main.py` on an Apple M4 Max).
+[results/results.csv](results/results.csv) contains the raw results, and
+[results/summary.md](results/summary.md) presents them as tables. Additional calculations
+and measurements from the checkpoint are identified in the text. "Change vs FP32" is `PPL_quantized / PPL_FP32 - 1`
 on 358,400 held-out tokens. The baseline is the `medium` model (4.25M parameters, FP32
 perplexity 40.41).
 
-How to read the intervals: a 95% CI in the tables below is a paired bootstrap over the 1,400
-test windows, with both models held fixed. It says how precisely the change is measured on
-these test books. It does not cover other books or a model trained again. Windows cut from one
-book are also not independent, so we report a second interval that resamples the 17 test books
-as whole units; it is usually wider (for INT4 per-channel: [+10.36%, +11.64%] instead of
-[+10.73%, +11.20%]). With only 17 books this second interval is rough. Both intervals of every
+The window-level 95% CIs use a paired bootstrap over the 1,400 test windows, with both models
+held fixed. They describe sampling uncertainty within these test books and exclude variation
+between training runs. Since windows from one book are not independent, we also resample
+the 17 books as whole units. These intervals are usually wider (for INT4 per-channel:
+[+10.36%, +11.64%] instead of [+10.73%, +11.20%]), although the number of books is still small. Both intervals of every
 E1-E5 configuration are in [results/results.csv](results/results.csv); the tables of E1, E2, E3
 and E5 in [results/summary.md](results/summary.md) show them too.
 
@@ -76,12 +75,12 @@ and E5 in [results/summary.md](results/summary.md) show them too.
 
 | | Hypothesis | Verdict | Evidence |
 |---|---|---|---|
-| H1 | Storage shrinks about 2x / 4x / 8x at FP16 / INT8 / INT4 before the overhead of the scales; one scale per 32 weights lowers INT4 to 6.4x; peak memory shrinks less | supported | 1.99x / 3.92x / 7.66x smaller with per-channel scales. One scale per 32 weights: 5.00 bits per weight, which is 6.4x for the quantized weights and 6.31x for the whole file. Peak memory in the E1 workload falls from 23.05 MB to 8.61 MB (2.7x) |
+| H1 | Storage shrinks about 2x / 4x / 8x at FP16 / INT8 / INT4 before the overhead of the scales; one scale per 32 weights lowers INT4 to 6.4x; peak memory may shrink less | supported | 1.99x / 3.92x / 7.66x smaller with per-channel scales. One scale per 32 weights: 5.00 bits per weight, which is 6.4x for the quantized weights and 6.31x for the whole model. Peak memory in the E1 workload falls from 23.05 MB to 8.61 MB (2.7x) |
 | H2 | FP16 and per-channel INT8 stay within about 1% of the FP32 perplexity | supported | +0.00% and +0.03% perplexity |
-| H3 | Per-tensor INT4 degrades sharply; finer scales recover most of the loss; protecting outlier channels recovers more | partly supported | +49.95% per tensor, +10.97% per channel, +6.23% per group of 32; protecting 5% of the channels only moves +10.97% to +9.46% |
+| H3 | Per-tensor INT4 degrades sharply; finer scales remove most of the increase; protecting outlier channels removes more | partly supported | +49.95% per tensor, +10.97% per channel, +6.23% per group of 32; protecting 5% of the channels only moves +10.97% to +9.46% |
 | H4 | The output head and the token embedding are the most fragile, the MLP the most tolerant | not supported, measured as the perplexity change of a whole component | W_qkv changes perplexity most with either kind of scale, the position embedding least with per-channel scales. Per weight the order is different (see E3) |
 | H5 | Little or no speed-up, possibly a slowdown | supported | generation is slower, not faster: 282 tokens/s in FP32, 110 tokens/s in INT4 on the CPU (2.55 times the time per token) |
-| H6 | Larger models lose less at the same bit width | supported at INT4 within our three models | INT4 per-channel: +31.72% (0.9M), +10.97% (4.2M), +6.83% (12.3M). At INT8 the small model loses most (+0.09%), but the loss does not keep falling with size: medium (+0.03%) and large (+0.04%) are not separated. At FP16 the change is within 0.001% at every size |
+| H6 | Larger models have a smaller perplexity increase at the same bit width | supported at INT4 within our three models | INT4 per-channel: +31.72% (0.9M), +10.97% (4.2M), +6.83% (12.3M). At INT8 the small model has the largest increase (+0.09%), but the increase does not keep falling with size: medium (+0.03%) and large (+0.04%) are not separated. At FP16 the change is within 0.001% at every size |
 
 ### E1: precision sweep
 
@@ -94,21 +93,19 @@ and E5 in [results/summary.md](results/summary.md) show them too.
 | INT8 per-channel | 4.34 MB | 3.92x | 10.66 MB | 40.43 | +0.03% [+0.02, +0.04] | [+0.01, +0.05] | 98.2% | 201 | 280 |
 | INT4 per-channel | 2.22 MB | 7.66x | 8.61 MB | 44.85 | +10.97% [+10.73, +11.20] | [+10.36, +11.64] | 72.1% | 110 | 232 |
 
-INT8 is close to free: a quarter of the storage for +0.03% perplexity. INT4 halves the storage
-again and costs +10.97%. The quantized models are slower, because every forward pass first
-turns the stored codes back into FP32 weights. Speed is measured at run time and changes from
-run to run; a rerun from the same checkpoints on the same machine and device reproduces all
-other columns exactly (see [Reproducibility notes](#reproducibility-notes)). The GPU is Apple
-MPS.
+INT8 uses about a quarter of the FP32 storage with a 0.03% perplexity increase. INT4 halves
+that storage again, with a 10.97% increase. Generation is slower in this implementation,
+which reconstructs FP32 weights on each forward pass instead of using integer matrix
+multiplication. The GPU measurements use Apple MPS. Timings vary between runs; the other
+columns were reproduced in the setup described in [Reproducibility notes](#reproducibility-notes).
 
 Peak memory is the stored size plus the peak of all temporary tensors during generation
 (activations, attention intermediates, dequantized weights and unpacked codes together). That
 temporary part (column `transient_mem_mb`) is 6.06 MB for FP32 and 6.32 to 6.39 MB for the
-three other formats, so from
-FP32 to INT4 the peak falls by 14.44 MB while the storage falls by 14.77 MB: nearly the same
-number of megabytes, but a smaller factor (2.7x against 7.66x), because the temporary part does
-not shrink. The measurement does not separate what the temporary part consists of, and it is
-for one workload: one sequence, a 64-token prompt extended by 192 generated tokens, on the CPU.
+three other formats. From FP32 to INT4, the peak falls by 14.44 MB and storage by 14.77 MB.
+The absolute savings are similar, but the ratios differ (2.7x versus 7.66x) because temporary
+memory does not shrink. We measure its total peak without attributing it to individual tensor
+types. The workload is one sequence on the CPU, with a 64-token prompt and 192 generated tokens.
 
 [results/samples.md](results/samples.md) shows text generated by each format from the same
 prompts and seed.
@@ -125,9 +122,9 @@ prompts and seed.
 | one per 64 weights | +0.03% | 8.50 | +7.60% | 4.50 | 2.43 MB |
 | one per 32 weights | +0.03% | 9.00 | +6.23% | 5.00 | 2.69 MB |
 
-At INT8 the granularity hardly matters. At INT4 it is the main lever: going from one scale per
-tensor to one per output channel removes most of the loss for 0.10 extra bits per weight, and
-smaller groups keep helping at a growing storage cost.
+All INT8 configurations stay within about 0.1% of FP32 perplexity. Scale granularity matters
+much more at INT4: per-channel scales reduce the increase from 49.95% to 10.97% for 0.10
+extra bits per weight. Smaller groups improve the result further but require more storage.
 
 The figure below illustrates the mechanism on one matrix, the first attention matrix `W_qkv`.
 A few of its weights lie far out in the tails (left panel, log scale). With one scale for the
@@ -154,24 +151,22 @@ One component in INT4, everything else in FP32:
 | MLP (fc1, fc2) | 49.5% | +1.96% | +6.02% | 0.04 | 0.12 |
 | output head | 12.1% | +1.62% | +5.65% | 0.13 | 0.47 |
 
-Measured as the experiment was planned, by the perplexity change of a whole component, W_qkv
-is the most sensitive component with either kind of scale, not the output head or the token
-embedding. H4 is not supported on that measure.
+Quantizing W_qkv gives the largest perplexity increase under both scale granularities.
+This differs from H4, which predicted that the output head and token embedding would be most
+sensitive and the MLP most tolerant. H4 is not supported by the planned whole-component measure.
 
-The components differ 32-fold in size, so the last two columns divide the change by the
-component's share of the weights (the share is of the 4.24M weights in matrices; computed from
-the unrounded values in `results.csv`). This is a
-description, not a second test of H4: the proposal named no normalization, and a ratio is not
-the contribution of an individual weight. Per weight the MLP changes perplexity least with
-both kinds of scale, which is what the proposal expected of it, and the position embedding
-most. The output head and the token embedding are not the most fragile in either view.
+The components differ 32-fold in size. The last two columns therefore divide the change by
+each component's share of the 4.24M matrix weights, using unrounded values from `results.csv`.
+Under this normalization, the MLP has the smallest change and the position embedding the
+largest for both scale types. This is a supplementary description, not a second test of H4
+or a measure of individual weights' contributions. Neither view places the output head or
+token embedding first.
 
-One caveat for the per-tensor column: W_qkv stacks the Q, K and V projections in one matrix,
-so "one scale per tensor" gives the three one shared scale although their weight ranges differ
-(largest absolute weight in the first block: 0.30 for Q, 0.34 for K, 0.21 for V). Its +14.99%
-therefore also reflects this storage layout, and the same holds for a part of the per-tensor
-result of E2. We did not measure how large that part is. With per-channel scales every row has
-its own scale and the layout plays no role.
+The per-tensor result also depends on W_qkv's layout. Q, K and V are stacked in one matrix
+and share a scale, although their largest absolute weights in the first block are 0.30,
+0.34 and 0.21. This affects the +14.99% result and the per-tensor configurations of E2 and
+E5 that quantize W_qkv. We did not measure the size of this effect. Per-channel scales are
+computed separately for each row, so stacking Q, K and V does not change those scales.
 
 Follow-up: keeping W_qkv (chosen on validation data) in INT8 and the rest in INT4 gives +7.79%
 at 2.61 MB (6.50x), against +10.97% at 2.22 MB for INT4 everywhere. The
@@ -191,29 +186,26 @@ Per-channel INT4 with a share of each linear layer's input channels kept in FP16
 | 2% | +10.22% | +10.28% | +10.73% (+10.66 to +10.80) | 2.36 MB | 4.37 |
 | 5% | +9.46% | +9.64% | +10.27% (+10.01 to +10.45) | 2.59 MB | 4.80 |
 
-Protecting channels helps a little, and part of the gain does not depend on which channels are
-chosen: at 5%, random channels already take the loss from +10.97% to +10.27%, activation-chosen
-ones to +9.46%. Choosing by calibration activations is better than choosing at random at every
-share (below the range of the five random draws). It is also ahead of choosing by weight norm
-at every share, but only by 0.05 to 0.23 points, which is too little for us to rank the two
-methods. The small gain is consistent with the left panel: with the score we use, the largest
-absolute activation of a channel on the 64 calibration sequences, the largest input channel of
-a layer is only 1.5 to 2.2 times the layer median, so this score separates the channels
-little. This is an observation about one statistic on these calibration inputs, not a proof of
-the cause: another statistic (AWQ ranks channels by their mean absolute activation) or other
-inputs could single out other channels, and we did not test whether that would change the
-result. E4 also tests only the idea of keeping some channels at higher precision. It is not
-an implementation of AWQ, which rescales channels by a searched factor. For the same storage,
-finer scales (E2) help more.
+Protecting 5% of channels chosen at random reduces the perplexity increase from +10.97% to
++10.27%; activation-based selection reaches +9.46%. The random control shows that some
+improvement comes from higher precision regardless of the selection rule. At every share,
+activation-based selection is below all five random draws. Its advantage over weight norm
+is only 0.05 to 0.23 percentage points, which is insufficient to rank those methods reliably.
+
+With our maximum-absolute-activation score on 64 calibration sequences, the largest channel
+value in each layer is 1.5 to 2.2 times the median. This does not establish why the benefit
+is limited. Mean absolute activation, as used in AWQ, or a different calibration set could
+select other channels; we did not test those alternatives. Our method retains selected
+columns in FP16, whereas AWQ searches for channel rescaling factors. E4 is not an AWQ
+implementation. At similar storage costs, the finer scales of E2 give better results.
 
 ### E1-E4 together: stored size against perplexity
 
 ![Stored size against perplexity change: every uniform format on the left; on the right, finer scales, FP16 input channels and one INT8 component compared as ways of spending storage beyond INT4 per-channel](results/figures/fig_size_quality.png)
 
-The left panel puts every format that treats all weight matrices alike on the two axes that
-are traded against each other. The right panel enlarges the dotted box: three ways of spending
-storage beyond INT4 with per-channel scales (2.22 MB, +10.97%), each from a different
-experiment.
+The left panel compares stored size and perplexity change for the uniform formats. The
+right panel enlarges the dotted box to compare finer scales, FP16 channel protection and
+mixed precision against per-channel INT4 (2.22 MB, +10.97%).
 
 | Extra storage spent on | Configuration | Stored size | Change vs FP32 |
 |---|---|---|---|
@@ -223,20 +215,19 @@ experiment.
 | input channels kept in FP16 (E4) | 5%, chosen by activation | 2.59 MB | +9.46% |
 | one component in INT8 (E3) | W_qkv | 2.61 MB | +7.79% |
 
-Among the configurations we measured, finer scales give the best trade-off. One scale per 64
-weights reaches about the loss of the mixed-precision model (+7.60% against +7.79%; their
-window intervals overlap) with a smaller file (2.43 against 2.61 MB), and one scale per 32
-weights is lower still (+6.23% at 2.69 MB). Keeping 5% of the input channels in FP16 takes
-about as much storage as the mixed-precision model and recovers less.
+Finer scales give the best trade-off among the configurations tested. Group-64 INT4 has a
+similar perplexity increase to the mixed model (+7.60% versus +7.79%; their window intervals
+overlap) at a smaller size (2.43 versus 2.61 MB). Group-32 reaches +6.23% at 2.69 MB.
+Protecting 5% of input channels uses about as much storage as the mixed model but gives a
+larger perplexity increase.
 
 Three limits of this comparison:
 
-- **Mixed precision is one point.** We measured a single assignment, INT8 for the component
-  with the largest total change in E3. Per weight and with per-channel scales, the setting of
-  the mixed model, the E3 table shows a larger change for the position embedding and for W_o
-  than for W_qkv. Giving INT8 to such small components may be a
-  better use of the same storage; we did not measure it, so the figure does not rank mixed
-  precision as a method.
+- **One mixed-precision configuration.** We assigned INT8 to the component with the largest
+  total change in E3. Under the per-channel setting used here, the position embedding and W_o
+  have larger changes per weight than W_qkv. Assigning INT8 to these smaller components might
+  use storage more effectively, but we did not test this. The figure therefore does not rank
+  mixed precision as a general method.
 - **A gap in sizes.** No configuration lies between 2.69 MB and the smallest INT8 model
   (4.28 MB).
 - **No combinations.** The three approaches were not combined.
@@ -253,10 +244,10 @@ Three models trained with one recipe, each compared with its own FP32 version:
 | medium | 4.2M | 40.41 | +0.00% | +0.03% | +10.97% | +49.95% |
 | large | 12.3M | 34.20 | -0.00% | +0.04% | +6.83% | +33.85% |
 
-The INT4 loss shrinks as the model grows, with either kind of scale. FP16 and INT8 are close
-to lossless at every size. E5 repeats the quality and storage measurements of E1 (and the
-speed, with fewer repetitions); peak memory and text samples were measured on the baseline
-only. This is a trend over three models, not an isolated effect of size:
+At INT4 the perplexity increase is smaller for the larger models, with either kind of scale.
+At FP16 and INT8 the change stays at or below +0.10% at every size. E5 repeats E1's quality,
+storage and speed measurements, with fewer timing repetitions. Peak memory and text samples
+were measured only in E1. The size comparison is descriptive:
 each size was trained once, depth and width grow together (2 / 4 / 6 layers, d_model 128 / 256
 / 384), and the same token budget does not guarantee that every size is equally converged
 (the training curves are under [Data and models](#data-and-models)).
@@ -264,18 +255,18 @@ each size was trained once, depth and width grow together (2 / 4 / 6 layers, d_m
 ## Baseline and evaluation settings
 
 Every quantized model in E1-E4 is derived from **one** FP32 checkpoint, `checkpoints/gpt_medium.pt`,
-and compared with it under one evaluation setup. Nothing but the weight format changes between
-two rows of the results.
+and compared with it under one evaluation setup. The experiments vary the weight precision,
+scale granularity and components that are quantized.
 
-- **Baseline.** We started from our own homework implementation, which the project description
-  allows, and trained the models here. The `medium` model (4 layers, d_model 256, 4.25M
+- **Baseline.** The model code is our own homework implementation, and the models were trained
+  here. The `medium` model (4 layers, d_model 256, 4.25M
   parameters) is the FP32 baseline of E1-E4; the proposal named it as the alternative to
   course-provided weights. It is also the middle model of E5.
-- **Held-out text.** 1,400 non-overlapping 256-token windows spread evenly over the 17 test
+- **Held-out text.** 1,400 non-overlapping 256-token windows, evenly spaced within each of the 17 test
   books: 358,400 predicted tokens. The same windows are used for every configuration.
 - **Decisions use validation data only.** 800 windows from the validation books pick each
-  model's checkpoint (lowest validation loss) and the component of the E3 follow-up. The test
-  windows are only ever scored.
+  model's checkpoint (lowest validation loss) and the component of the E3 follow-up. No choice is
+  made on the test windows.
 - **Calibration (E4).** 64 sequences of 256 tokens drawn from the training books.
 - **Intervals.** Two paired bootstrap 95% intervals of the relative perplexity change, both
   for fixed models: one resamples test windows (2,000 resamples), one resamples whole test
@@ -285,8 +276,8 @@ two rows of the results.
   the bootstrap. This makes the evaluation of a given checkpoint repeatable. It does not make
   training repeatable bit for bit (see [Reproducibility notes](#reproducibility-notes)).
 - **Device.** All quality numbers of one run come from one device; the committed ones were
-  computed on Apple MPS. Speed is measured on the CPU and, if present, on the GPU of the same
-  machine; memory on the CPU.
+  computed on Apple MPS. Speed is measured on the CPU and, if the run uses a GPU (MPS or CUDA),
+  on that GPU as well; memory on the CPU.
 
 ## Experiments
 
@@ -305,7 +296,7 @@ Everything lands in `results/`:
 
 | File | Content |
 |---|---|
-| `results.csv` | one row per evaluated configuration (all experiments); the single source for every number in the report |
+| `results.csv` | one row per evaluated configuration; the source of the experimental result tables |
 | `summary.md` | the same numbers as readable tables, one per experiment |
 | `samples.md` | text generated by each precision from the same prompts and seed (qualitative comparison) |
 | `figures/fig_e1_precision.png` | E1: storage, peak memory, perplexity change and speed per precision |
@@ -334,11 +325,11 @@ Columns of `results.csv`:
 | `rel_ppl`, `rel_ppl_lo`, `rel_ppl_hi` | `ppl / ppl_fp32 - 1` and its 95% paired-bootstrap interval, test windows resampled |
 | `rel_ppl_book_lo`, `rel_ppl_book_hi` | the 95% interval of `rel_ppl` with whole test books resampled (E1-E5) |
 | `top1_agreement`, `kl` | share of positions with the same argmax token as FP32; mean KL(FP32 ‖ quantized) in nats |
-| `storage_mb`, `compression` | bytes of the whole state dict (codes, scales, biases, LayerNorm) in MB (10^6 bytes); FP32 size divided by it |
-| `quantized_weights` | number of weights stored in reduced precision (0 in an FP32 row) |
+| `storage_mb`, `compression` | bytes of all tensors in the state dict (codes or FP16 weights, scales, the protected columns of E4, and everything left in FP32) in MB (10^6 bytes), without the overhead of a file format; FP32 size divided by it (E1-E5; in E6 an estimate, empty for single-component rows) |
+| `quantized_weights` | number of weights stored in reduced precision (0 in an FP32 row of E1-E5) |
 | `bits_per_weight`, `scales_mb`, `protected_mb` | storage cost per quantized weight including overhead; the overhead itself (E1-E5) |
 | `peak_mem_mb`, `transient_mem_mb` | E1: peak allocated tensor memory while generating on CPU; the part that is not stored weights |
-| `tok_s_cpu`, `tok_s_gpu` | generation speed in tokens per second (CPU; and MPS or CUDA if present) |
+| `tok_s_cpu`, `tok_s_gpu` | generation speed in tokens per second (CPU; and the run's device when it is MPS or CUDA) |
 | `eval_tokens` | number of predicted tokens the row was scored on |
 
 ## How the quantizer works
@@ -357,7 +348,7 @@ w_hat = code * scale                               recomputed in FP32 inside for
 - **Granularity** is which weights share a scale: the whole matrix, one row (output channel),
   or `group_size` consecutive weights of a row. Finer scales fit the weights better but cost
   storage: one FP32 scale per 32 INT4 weights adds 1 bit per weight.
-- **INT4 really takes 4 bits.** Two codes are packed into each byte (`pack_int4`), row by row,
+- **INT4 packing.** Two codes are packed into each byte (`pack_int4`), row by row,
   so an embedding lookup can still fetch whole rows.
 - **Only the weights change.** Quantized layers convert their weights back to FP32 in `forward`
   and then run the same FP32 arithmetic as the baseline; activations, biases and LayerNorm
@@ -412,9 +403,9 @@ code a place to hook. Neither changes the computation.
   ids. `data.py` compares the long sentences of every held-out book with the other splits and
   drops a book that shares more than 10% of them. Two validation books are dropped: *Timon of
   Athens* (97% of its sentences are in a training book) and *Antony and Cleopatra* (24% are in
-  a test book, another edition of the play). That leaves 17 validation books. No test book
-  shares text with the training books (at most 0.8% of its sentences), so the test set is the
-  full set of 17 books.
+  a test book, another edition of the play). That leaves 17 validation books. Test books had
+  at most 0.8% sentence overlap with the training books, below the duplicate threshold, so
+  we retained all 17 test books.
 - **Models**: `GPTModel` with 8 heads, context 256, vocabulary 2,000. small = 2 layers,
   d_model 128 (0.94M parameters); medium = 4 layers, d_model 256 (4.25M); large = 6 layers,
   d_model 384 (12.27M).
@@ -456,7 +447,7 @@ at the last step, but the curves are nearly flat by then: the last 10M tokens lo
 - **Checkpoints and results belong together.** `main.py` refuses to train a model while
   `results.csv` keeps rows of it. Three things can still leave `checkpoints/` newer than
   `results/`: a full `--retrain` run interrupted after the training, a run that trains a
-  missing model and is then stopped by the device check, and `python train.py <size>`, which
+  missing model and is then interrupted or stopped by the device check, and `python train.py <size>`, which
   replaces a checkpoint without the check of `main.py`. In each case run `python main.py` to
   the end, which keeps the new checkpoints and regenerates consistent results. Going back to the committed checkpoints and
   results instead means restoring both directories from git, which discards any local change
@@ -465,7 +456,7 @@ at the last step, but the curves are nearly flat by then: the last 10M tokens lo
   is the median of 5 timed generations in E1 and of 3 in E5, after one warm-up, each of 192
   new tokens from a 64-token prompt. The committed run times the medium model twice, in E1 and
   again in E5: the two CPU speeds of a format differ by at most 0.8%, the two GPU (MPS) speeds
-  by up to 7.4%. Read the GPU speeds as rough values. The CPU speeds were measured with
+  by up to 7.4%. Read the GPU speeds as approximate values. The CPU speeds were measured with
   PyTorch's default thread count on this machine (10 threads); we did not vary it, and under
   load or with another thread count the speeds and the gaps between the formats can be
   different.
