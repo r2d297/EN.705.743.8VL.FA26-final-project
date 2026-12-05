@@ -369,6 +369,8 @@ w_hat = code * scale                               recomputed in FP32 inside for
 ## Layout
 
 ```
+705.743_Final_Report_GPT_Quantization.pdf
+                    the final report
 main.py             entry point: runs data preparation, experiments, figures
 experiments.py      E1-E6, one function each
 evaluate.py         perplexity, agreement with FP32, bootstrap interval, speed, peak memory, sampling

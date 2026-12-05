@@ -23,3 +23,6 @@ results_quick/
 ~$*
 .vscode/
 .idea/
+
+# Source and build files of the report; the deliverable is 705.743_Final_Report_GPT_Quantization.pdf in the root
+report/
