@@ -320,8 +320,9 @@ def runtime_fields(ctx, qmodel):
     These are the measurements behind H5 (speed) and the memory part of H1. Generation is
     greedy and has no KV cache (evaluate.generate_greedy), so every new token is a full forward
     pass in which the stored weights are dequantized to FP32 again. That repeated conversion
-    is the extra work H5 refers to, and the temporary FP32 copies are why peak memory need not
-    shrink with the stored size.
+    is the extra work H5 refers to. The temporary FP32 copies are also part of the transient
+    memory peak, together with the activations and the attention intermediates; the
+    measurement gives the peak of all of them and does not separate them.
 
     param ctx    : the shared Context (supplies the fixed prompt and the number of new tokens)
     param qmodel : the model to measure; it is moved between devices during the measurement

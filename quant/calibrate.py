@@ -6,6 +6,11 @@ rounding error its weights carry. We therefore run a small calibration set throu
 model, record for every weight matrix the largest |activation| seen in each input channel, and
 keep the weight columns of the top-scoring channels in FP16.
 
+This takes the idea from AWQ, not the method. AWQ scores a channel by its mean absolute
+activation and rescales the channels by a searched factor before quantizing all of them. Here
+the score is the maximum, as written in our proposal, and the chosen columns are simply kept
+at higher precision.
+
 Two control selections of the same size are provided: a uniformly random one, and one that
 ranks channels by the L2 norm of their weights (no data needed). If activation-based selection
 does not beat them, the benefit comes from spending extra bits, not from *which* channels get
@@ -146,7 +151,8 @@ def select_channels(model, fraction, mode, activation_stats=None, generator=None
             # no entry at all: quantize_model() treats a missing name as "nothing protected"
             continue
         if mode == "activation":
-            # the AWQ criterion: the k channels whose activation reached the largest magnitude
+            # the criterion of our proposal: the k channels whose activation reached the largest
+            # magnitude (AWQ itself ranks by the mean magnitude, see the module docstring)
             idx = torch.topk(activation_stats[name], k).indices
         elif mode == "weight":
             # data-free control. The norm over dim 0 runs across the output channels and
