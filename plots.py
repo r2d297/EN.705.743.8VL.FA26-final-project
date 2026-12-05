@@ -18,6 +18,7 @@ Each figure answers one experiment's question:
     fig_e4_outliers.png        E4   outlier input channels, and the effect of protecting them
     fig_e6_outliers.png        E6   the same two panels for pretrained GPT-2
     fig_e5_model_size.png      E5   perplexity change on the small / medium / large models
+    fig_size_quality.png       E1-4 stored size against perplexity change, all in one plot
     fig_weight_histogram.png   -    one weight matrix against the INT4 grid (background to E2)
     fig_training.png           -    validation loss of the FP32 models during training
     fig_architecture.png       -    block diagram of the model and of the quantization steps
@@ -613,6 +614,162 @@ def fig_model_size(rows, out_dir):
     save(fig, out_dir, "fig_e5_model_size.png")
 
 
+# ---- E1-E4 together ----------------------------------------------------------------------------
+
+def _labelled_points(ax, points, color, marker, label, line=True, first_marker=True):
+    """Draw one series of fig_size_quality() and write a short text next to each point.
+
+    param ax     : the axes
+    param points : list of (x, y, text, (dx, dy), ha) in the order the line passes through
+                   them; (dx, dy) is the offset of the text from its point, in points, and ha
+                   its horizontal alignment. An empty text leaves a point unlabelled.
+    param color  : color of the line and markers (the text is always in ink)
+    param marker : matplotlib marker; the series differ in marker shape as well as in color
+    param label  : legend entry
+    param line   : False draws the markers only (a series with a single configuration)
+    param first_marker : False draws no marker on the first point: the line then only starts
+                   there, at a point that belongs to another series and has that one's marker
+    """
+    if not points:
+        return
+    ax.plot([p[0] for p in points], [p[1] for p in points], marker=marker, color=color, label=label,
+            linestyle="-" if line else "none", markersize=6.5,
+            markevery=None if first_marker else slice(1, None))
+    for x, y, text, offset, ha in points:
+        if text:
+            ax.annotate(text, (x, y), xytext=offset, textcoords="offset points", ha=ha, va="center",
+                        fontsize=6.8, color=INK, linespacing=1.15)
+
+
+def fig_size_quality(rows, out_dir):
+    """E1-E4 on one pair of axes: stored size against perplexity change, for the baseline model.
+
+    The other figures each vary one thing. This one puts every way of storing the baseline
+    model on the two axes a user of the model trades against each other, bytes on disk and
+    loss of quality, so that configurations of different experiments can be compared directly.
+    Lower and further left is better.
+
+    Left panel: the formats that treat every weight matrix alike (FP32 and FP16 from E1, the
+    five scale granularities of E2 at INT8 and at INT4). Size is on a log axis because the
+    formats halve it step by step; the perplexity change uses the axis of fig_granularity,
+    linear between -0.01% and +0.01% and logarithmic beyond. A dotted box marks the region the
+    right panel enlarges.
+
+    Right panel, linear axes: the three ways we tried of spending storage beyond INT4 with
+    per-channel scales. All three start from that configuration (the first point of the
+    "finer scales" line): more scales (E2: groups of 128, 64, 32 weights), input channels kept
+    in FP16 (E4, channels chosen by calibration activation), and one component stored in INT8
+    (the mixed-precision follow-up of E3). INT4 with one scale per tensor is not in this
+    panel: its loss is several times larger and would flatten everything else; it is in the
+    left panel.
+
+    The colors follow PRECISION_COLOR: orange for models that hold INT4 codes only, aqua for
+    the one that adds FP16 columns, blue for the one that adds an INT8 component.
+
+    param rows    : all result rows from load_results()
+    param out_dir : results directory; the file goes to <out_dir>/figures/
+
+    Skipped when the CSV has no E2 rows. FP32 and FP16 (E1), the E3 point and the E4 line are
+    each left out when their rows are missing. The positions of the labels are chosen for the
+    results of the study; on other numbers (a --quick run on a briefly trained model, where
+    the points lie in no particular order) labels can overlap.
+    """
+    e2 = [r for r in select(rows, experiment="E2", components="", protect_mode="") if r["granularity"]]
+    if not e2:
+        return
+    by_key = {(r["precision"], granularity_label(r)): r for r in e2}
+    # the granularities of each precision that have a row, from the coarsest to the finest
+    sweep = {p: [by_key[(p, g)] for g in GRANULARITY_ORDER if (p, g) in by_key] for p in ("int8", "int4")}
+
+    fig, (left, right) = plt.subplots(1, 2, figsize=(7.2, 2.9), gridspec_kw={"width_ratios": [1, 1.35]})
+
+    # ---- left: the uniform formats ----
+    for precision in ("int8", "int4"):
+        series = sweep[precision]
+        left.plot([r["storage_mb"] for r in series], [pct(r["rel_ppl"]) for r in series], marker="o",
+                  color=PRECISION_COLOR[precision], markersize=5)
+    # FP32 is the reference (a change of exactly 0) and FP16 the first step down; one point each
+    for precision, color in (("fp32", GRAY), ("fp16", PRECISION_COLOR["fp16"])):
+        for r in select(rows, experiment="E1", precision=precision):
+            left.plot([r["storage_mb"]], [pct(r["rel_ppl"])], marker="o", color=color, markersize=5)
+            left.annotate(precision.upper(), (r["storage_mb"], pct(r["rel_ppl"])), xytext=(0, 7),
+                          textcoords="offset points", ha="center", va="bottom", fontsize=6.8, color=INK)
+    # one label per sweep, at its coarsest granularity: the first point of the line
+    if sweep["int8"]:
+        r = sweep["int8"][0]
+        left.annotate("INT8, five\nscale granularities", (r["storage_mb"], pct(r["rel_ppl"])), xytext=(0, 8),
+                      textcoords="offset points", ha="center", va="bottom", fontsize=6.8, color=INK,
+                      linespacing=1.15)
+    if sweep["int4"]:
+        r = sweep["int4"][0]
+        left.annotate(f"INT4 {granularity_label(r)}\n{pct(r['rel_ppl']):+.2f}%", (r["storage_mb"], pct(r["rel_ppl"])),
+                      xytext=(7, 2), textcoords="offset points", ha="left", va="center", fontsize=6.8,
+                      color=INK, linespacing=1.15)
+    left.set_xscale("log")
+    left.set_yscale("symlog", linthresh=0.01, linscale=0.4)
+    # sizes halve from one format to the next: label the axis at powers of two, as plain numbers
+    left.set_xticks([2, 4, 8, 16], ["2", "4", "8", "16"])
+    left.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    lowest = min([0.0] + [pct(r["rel_ppl"]) for r in e2])
+    # headroom above the highest point for its label; the lower limit as in fig_model_size
+    left.set_ylim(min(-0.004, 2 * lowest), left.get_ylim()[1] * 3)
+    left.set_xlim(1.75, 24)
+    left.set_xlabel("stored size (MB, log scale)")
+    left.set_ylabel("perplexity change vs FP32 (%)")
+    left.set_title("Every weight matrix in the same format")
+
+    # ---- right: three ways of spending storage beyond INT4 per-channel ----
+    # The offset (dx, dy) and alignment of each label keep the labels of neighbouring points of
+    # different series apart: the scale sweep is labelled below and to the left of its points,
+    # the protected-channel sweep above, the mixed model to the right.
+    scales = [(r["storage_mb"], pct(r["rel_ppl"]), f"{granularity_label(r)}\n{pct(r['rel_ppl']):+.2f}%",
+               (-5, -11), "right")
+              for r in sweep["int4"] if granularity_label(r) != "per-tensor"]
+    if scales and scales[0][2].startswith("per-channel"):
+        # the common starting point: one line of text above it, running to the right
+        x, y, text, _, _ = scales[0]
+        scales[0] = (x, y, "INT4 " + text.replace("\n", ", "), (-8, 12), "left")
+    e4 = sorted(select(rows, experiment="E4", protect_mode="activation"), key=lambda r: r["protect_fraction"])
+    # Only the largest share is labelled with its value; the smaller ones sit close together
+    # near the starting point and get their share alone (their values are in summary.md).
+    protected = [(r["storage_mb"], pct(r["rel_ppl"]), f"{pct(r['protect_fraction']):.0f}%", (0, 9), "center")
+                 for r in e4]
+    if protected:
+        x, y, text, _, _ = protected[-1]
+        protected[-1] = (x, y, f"{text} of input channels\n{y:+.2f}%", (0, 13), "center")
+    # The protected-channel line starts where the scale line starts: the same model, with 0% of
+    # its channels protected. That point keeps the marker of the scale line.
+    shared_start = bool(protected and scales)
+    if shared_start:
+        protected.insert(0, scales[0][:2] + ("", (0, 0), "center"))
+    mixed = [(r["storage_mb"], pct(r["rel_ppl"]),
+              f"{r['components'].split(':')[1]} in INT8\n{pct(r['rel_ppl']):+.2f}%", (8, 0), "left")
+             for r in select(rows, experiment="E3", precision="mixed")]
+    # the protected-channel line first, so that the marker of the shared starting point is on top
+    _labelled_points(right, protected, PRECISION_COLOR["fp16"], "s", "input channels kept in FP16 (E4)",
+                     first_marker=not shared_start)
+    _labelled_points(right, scales, PRECISION_COLOR["int4"], "o", "finer scales (E2)")
+    _labelled_points(right, mixed, PRECISION_COLOR["int8"], "D", "one component in INT8 (E3)", line=False)
+    drawn = scales + protected + mixed
+    if drawn:
+        xs, ys = [p[0] for p in drawn], [p[1] for p in drawn]
+        # margins for the labels: below the lowest point, above the highest, and to the right
+        x_span, y_span = max(xs) - min(xs) or 1.0, max(ys) - min(ys) or 1.0
+        right.set_xlim(min(xs) - 0.12 * x_span, max(xs) + 0.30 * x_span)
+        right.set_ylim(min(ys) - 0.32 * y_span, max(ys) + 0.20 * y_span)
+        # the same region as a dotted box in the left panel
+        (x0, x1), (y0, y1) = right.get_xlim(), right.get_ylim()
+        left.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=MUTED, linewidth=0.8,
+                                     linestyle=":", zorder=3))
+        left.annotate("right panel", (x1, np.sqrt(y0 * y1) if y0 > 0 else y1), xytext=(5, 0),
+                      textcoords="offset points", ha="left", va="center", fontsize=6.5, color=MUTED)
+    right.set_xlabel("stored size (MB)")
+    right.set_title("Spending storage beyond INT4 per-channel")
+    right.legend(loc="lower left")
+    fig.tight_layout(w_pad=1.5)
+    save(fig, out_dir, "fig_size_quality.png")
+
+
 # ---- supporting figures ------------------------------------------------------------------------
 
 def fig_weight_histogram(out_dir, checkpoint, matrix="layers.0.mha.W_qkv"):
@@ -1020,6 +1177,7 @@ def make_all(out_dir=None):
     fig_outliers(rows, out_dir, "E6", "e6_activation_scores.pt", GPT2_FAMILIES, "fig_e6_outliers.png",
                  "GPT-2 small", log_y=True)
     fig_model_size(rows, out_dir)
+    fig_size_quality(rows, out_dir)
     # The histogram shows the baseline model of E1-E4 (experiments.BASELINE = "medium"). A
     # --quick run keeps its throw-away checkpoints inside results_quick/ (main.py redirects
     # them with train.set_output_dirs()), so that directory is recognized by its name and the

@@ -111,6 +111,14 @@ At INT8 the granularity hardly matters. At INT4 it is the main lever: going from
 tensor to one per output channel removes most of the loss for 0.10 extra bits per weight, and
 smaller groups keep helping at a growing storage cost.
 
+The figure below illustrates the mechanism on one matrix, the first attention matrix `W_qkv`.
+A few of its weights lie far out in the tails (left panel, log scale). With one scale for the
+whole matrix the 15 INT4 levels have to span those few weights: 30% of the weights are stored
+as 0 and 97% use only the five codes from -2 to +2. With one scale per output channel or per
+group of 32 the weights are spread over all 15 codes (right panel).
+
+![Weights of the first attention matrix against the INT4 grid, and how the 15 INT4 codes are used with per-tensor, per-channel and group-32 scales](results/figures/fig_weight_histogram.png)
+
 ### E3: layer sensitivity
 
 ![E3: perplexity change when a single component is stored in INT4](results/figures/fig_e3_sensitivity.png)
@@ -128,7 +136,9 @@ One component in INT4, everything else in FP32:
 
 W_qkv is the most sensitive component, not the output head or the token embedding. Follow-up:
 keeping W_qkv (chosen on validation data) in INT8 and the rest in INT4 gives +7.79% at 2.61 MB
-(6.50x), against +10.97% at 2.22 MB for INT4 everywhere.
+(6.50x), against +10.97% at 2.22 MB for INT4 everywhere. The
+[comparison after E4](#e2-e4-together-stored-size-against-perplexity) sets this model next to
+the other ways of spending the same storage.
 
 ### E4: outlier-aware INT4
 
@@ -154,6 +164,30 @@ median, so the selection has little to exploit. This is an observation about the
 inputs, not a proof of the cause; other inputs could excite other channels. For the same
 storage, finer scales (E2) help more.
 
+### E2-E4 together: stored size against perplexity
+
+![Stored size against perplexity change: every uniform format on the left; on the right, finer scales, FP16 input channels and one INT8 component compared as ways of spending storage beyond INT4 per-channel](results/figures/fig_size_quality.png)
+
+The left panel puts every format that treats all weight matrices alike on the two axes that
+are traded against each other. The right panel enlarges the dotted box: three ways of spending
+storage beyond INT4 with per-channel scales (2.22 MB, +10.97%), each from a different
+experiment.
+
+| Extra storage spent on | Configuration | Stored size | Change vs FP32 |
+|---|---|---|---|
+| finer scales (E2) | one scale per 128 weights | 2.30 MB | +8.71% |
+| | one scale per 64 weights | 2.43 MB | +7.60% |
+| | one scale per 32 weights | 2.69 MB | +6.23% |
+| input channels kept in FP16 (E4) | 5%, chosen by activation | 2.59 MB | +9.46% |
+| one component in INT8 (E3) | W_qkv | 2.61 MB | +7.79% |
+
+Finer scales give the best trade-off of the three. One scale per 64 weights reaches about the
+loss of the mixed-precision model (+7.60% against +7.79%; their window intervals overlap) with
+a smaller file (2.43 against 2.61 MB), and one scale per 32 weights is lower still (+6.23% at
+2.69 MB). Keeping 5% of the input channels in FP16 takes about as much storage as the
+mixed-precision model and recovers less. Two limits: we measured no configuration between
+2.69 MB and the smallest INT8 model (4.28 MB), and we did not combine the three approaches.
+
 ### E5: model size
 
 <img src="results/figures/fig_e5_model_size.png" width="640" alt="E5: perplexity change of each format on the small, medium and large model">
@@ -169,11 +203,8 @@ Three models trained with one recipe, each compared with its own FP32 version:
 The INT4 loss shrinks as the model grows, with either kind of scale. FP16 and INT8 are close
 to lossless at every size. This is a trend over three models, not an isolated effect of size:
 each size was trained once, depth and width grow together (2 / 4 / 6 layers, d_model 128 / 256
-/ 384), and the same token budget does not guarantee that every size is equally converged.
-
-More figures: [training curves](results/figures/fig_training.png),
-[weights of one matrix against the INT4 grid](results/figures/fig_weight_histogram.png),
-[model and quantizer diagram](results/figures/fig_architecture.png).
+/ 384), and the same token budget does not guarantee that every size is equally converged
+(the training curves are under [Data and models](#data-and-models)).
 
 ## Baseline and evaluation settings
 
@@ -224,6 +255,7 @@ Everything lands in `results/`:
 | `figures/fig_e3_sensitivity.png` | E3: perplexity change when one component is INT4 |
 | `figures/fig_e4_outliers.png` | E4: protected channels chosen by activation / weight norm / at random, and the distribution of calibration scores |
 | `figures/fig_e5_model_size.png` | E5: perplexity change on the three model sizes |
+| `figures/fig_size_quality.png` | E1-E4 in one plot: stored size against perplexity change for every way of storing the baseline model |
 | `figures/fig_e6_outliers.png` | E6 only: the E4 figure for pretrained GPT-2 |
 | `figures/fig_weight_histogram.png` | weights of one matrix against the INT4 grid; use of the 15 codes |
 | `figures/fig_training.png` | validation loss of the three FP32 models |
@@ -252,6 +284,8 @@ Columns of `results.csv`:
 | `eval_tokens` | number of predicted tokens the row was scored on |
 
 ## How the quantizer works
+
+![Block diagram of the GPT with the quantized weight matrices marked, and the quantize / dequantize path of one weight matrix](results/figures/fig_architecture.png)
 
 Symmetric absmax round-to-nearest uniform quantization. For a group of weights that share one
 scale, with `qmax = 127` (INT8) or `7` (INT4):
@@ -330,6 +364,12 @@ code a place to hook. Neither changes the computation.
 - **GPT-2 small** (E6 only) is loaded with `transformers` and evaluated on the WikiText-2 raw
   test set in non-overlapping 1,024-token windows. Its calibration data are 16 windows of the
   WikiText-2 training split.
+
+<img src="results/figures/fig_training.png" width="480" alt="Validation loss of the small, medium and large FP32 models against the number of training tokens">
+
+Validation loss of the three FP32 models during training. It ends at 4.127 (small), 3.760
+(medium) and 3.590 (large) nats per token. For all three the lowest validation loss is the one
+at the last step, so none of them had stopped improving when the 100M-token budget ran out.
 
 ## Reproducibility notes
 
