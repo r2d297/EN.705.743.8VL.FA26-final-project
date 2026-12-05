@@ -75,12 +75,12 @@ and E5 in [results/summary.md](results/summary.md) show them too.
 
 | | Hypothesis | Verdict | Evidence |
 |---|---|---|---|
-| H1 | Storage shrinks about 2x / 4x / 8x at FP16 / INT8 / INT4 before the overhead of the scales; one scale per 32 weights lowers INT4 to 6.4x; peak memory may shrink less | supported | 1.99x / 3.92x / 7.66x smaller with per-channel scales. One scale per 32 weights: 5.00 bits per weight, which is 6.4x for the quantized weights and 6.31x for the whole model. Peak memory in the E1 workload falls from 23.05 MB to 8.61 MB (2.7x) |
+| H1 | Storage shrinks about 2x / 4x / 8x at FP16 / INT8 / INT4 before the overhead of the scales; one scale per 32 weights lowers INT4 to 6.4x; peak memory may shrink less | supported | 1.99x / 3.92x / 7.66x for the whole model with per-channel scales; 6.31x with one scale per 32 weights (6.4x for the quantized weights); peak memory at INT4 2.7x |
 | H2 | FP16 and per-channel INT8 stay within about 1% of the FP32 perplexity | supported | +0.00% and +0.03% perplexity |
 | H3 | Per-tensor INT4 degrades sharply; finer scales remove most of the increase; protecting outlier channels removes more | partly supported | +49.95% per tensor, +10.97% per channel, +6.23% per group of 32; protecting 5% of the channels only moves +10.97% to +9.46% |
 | H4 | The output head and the token embedding are the most fragile, the MLP the most tolerant | not supported, measured as the perplexity change of a whole component | W_qkv changes perplexity most with either kind of scale, the position embedding least with per-channel scales. Per weight the order is different (see E3) |
 | H5 | Little or no speed-up, possibly a slowdown | supported | generation is slower, not faster: 282 tokens/s in FP32, 110 tokens/s in INT4 on the CPU (2.55 times the time per token) |
-| H6 | Larger models have a smaller perplexity increase at the same bit width | supported at INT4 within our three models | INT4 per-channel: +31.72% (0.9M), +10.97% (4.2M), +6.83% (12.3M). At INT8 the small model has the largest increase (+0.09%), but the increase does not keep falling with size: medium (+0.03%) and large (+0.04%) are not separated. At FP16 the change is within 0.001% at every size |
+| H6 | Larger models have a smaller perplexity increase at the same bit width | supported at INT4 within our three models | INT4 per-channel: +31.72% (0.9M), +10.97% (4.2M), +6.83% (12.3M); INT8 and FP16 do not show the trend (see E5) |
 
 ### E1: precision sweep
 
@@ -245,7 +245,8 @@ Three models trained with one recipe, each compared with its own FP32 version:
 | large | 12.3M | 34.20 | -0.00% | +0.04% | +6.83% | +33.85% |
 
 At INT4 the perplexity increase is smaller for the larger models, with either kind of scale.
-At FP16 and INT8 the change stays at or below +0.10% at every size. E5 repeats E1's quality,
+At INT8 the small model has the largest increase (+0.09%), but medium (+0.03%) and large
+(+0.04%) are not separated. At FP16 the change is within 0.001% at every size. E5 repeats E1's quality,
 storage and speed measurements, with fewer timing repetitions. Peak memory and text samples
 were measured only in E1. The size comparison is descriptive:
 each size was trained once, depth and width grow together (2 / 4 / 6 layers, d_model 128 / 256
@@ -443,7 +444,7 @@ at the last step, but the curves are nearly flat by then: the last 10M tokens lo
   The committed tables
   belong to the committed checkpoints, and `python main.py --retrain` gives other numbers. The
   intervals in the tables do not cover this variation, as stated above, and this repository
-  holds no measurement of its size: each model was trained once.
+  holds no measurement of its size: each reported model comes from a single training run.
 - **Checkpoints and results belong together.** `main.py` refuses to train a model while
   `results.csv` keeps rows of it. Three things can still leave `checkpoints/` newer than
   `results/`: a full `--retrain` run interrupted after the training, a run that trains a
