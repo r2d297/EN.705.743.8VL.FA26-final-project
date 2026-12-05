@@ -267,9 +267,10 @@ Every quantized model in E1-E4 is derived from **one** FP32 checkpoint, `checkpo
 and compared with it under one evaluation setup. Nothing but the weight format changes between
 two rows of the results.
 
-- **Baseline.** The course-provided GPT weights were not available, so, as planned in the
-  proposal, the `medium` model trained here (4 layers, d_model 256, 4.25M parameters) is the
-  FP32 baseline of E1-E4. It is also the middle model of E5.
+- **Baseline.** We started from our own homework implementation, which the project description
+  allows, and trained the models here. The `medium` model (4 layers, d_model 256, 4.25M
+  parameters) is the FP32 baseline of E1-E4; the proposal named it as the alternative to
+  course-provided weights. It is also the middle model of E5.
 - **Held-out text.** 1,400 non-overlapping 256-token windows spread evenly over the 17 test
   books: 358,400 predicted tokens. The same windows are used for every configuration.
 - **Decisions use validation data only.** 800 windows from the validation books pick each
