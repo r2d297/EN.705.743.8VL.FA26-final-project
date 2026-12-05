@@ -161,8 +161,16 @@ def test_all_zero_row_does_not_divide_by_zero():
     w = torch.randn(4, 16)
     w[2] = 0
     codes, scales = quantizer.quantize(w, 4, "per_channel")
+    # The scale itself is checked: without the guard it would be 0, and the two assertions
+    # after this one would still hold where the NaN codes happen to be cast to the integer 0.
+    assert scales[2].item() == 1.0 and (scales > 0).all()
     assert torch.isfinite(scales).all() and codes[2].abs().sum() == 0
     assert torch.isfinite(quantizer.dequantize(codes, scales)).all()
+    # the same guard for a matrix of zeros with one scale, and for a group of zeros in a row
+    assert quantizer.compute_scales(torch.zeros(3, 8), 4, "per_tensor").item() == 1.0
+    w = torch.randn(2, 8)
+    w[0, 4:] = 0
+    assert quantizer.compute_scales(w, 4, "group", 4)[0, 1].item() == 1.0
 
 
 @pytest.mark.parametrize("cols", [1, 2, 7, 64])
@@ -384,6 +392,12 @@ def test_quantize_model_replaces_every_weight_matrix_and_keeps_the_original():
     # `type(m) is QuantizedWeight` counts matrices that were really converted.
     n_matrices = 2 + 4 * len(model.layers) + 1
     assert sum(type(m) is QuantizedWeight for m in qmodel.modules()) == n_matrices
+    # The quantized copy is returned in eval mode even when the FP32 model was left in train
+    # mode: the models have dropout, and a quantized model evaluated with dropout would be
+    # charged for more than its rounding error. The FP32 model itself is not switched.
+    model.train()
+    qmodel = quantize_model(model, QuantSpec("int4", "per_channel"))
+    assert not qmodel.training and model.training
 
 
 def test_error_grows_as_precision_drops():
@@ -522,7 +536,11 @@ def test_calibration_statistics_and_channel_selection():
     """
     model = tiny_model()
     batches = [torch.randint(100, (4, 32)) for _ in range(2)]    # token ids, (batch, sequence)
+    # Handed over in train mode on purpose: the statistics must be those of the deterministic
+    # model, so collect_input_absmax() has to switch dropout off itself.
+    model.train()
     stats = collect_input_absmax(model, batches)
+    assert not model.training
     # one entry per linear matrix, in forward order; the same names key `protected`
     assert list(stats) == linear_weight_names(model)
     # one value per INPUT channel of the matrix: fc1 reads the normalized residual stream
@@ -533,23 +551,33 @@ def test_calibration_statistics_and_channel_selection():
     # hooks are removed afterwards: the experiments go on using the same model object, and a
     # hook left behind would keep running on every later forward pass
     assert all(len(m._forward_pre_hooks) == 0 for m in model.modules())
-    # The values themselves, recomputed independently for one matrix: capture what fc1 of the
-    # first block receives on the same batches and reduce it by hand. collect_input_absmax()
-    # left the model in eval mode, so this second pass sees exactly the same activations.
-    seen = []
-    handle = model.layers[0].fc1.register_forward_pre_hook(lambda module, args: seen.append(args[0].detach()))
-    with torch.no_grad():
-        for batch in batches:
-            model(batch)
-    handle.remove()
-    # each captured tensor is (batch, sequence, 64): max of |x| over batch and sequence, then
-    # over the two batches, leaves one value per input channel
-    expected = torch.stack([x.abs().flatten(0, -2).amax(0) for x in seen]).amax(0)
-    assert torch.allclose(stats["layers.0.fc1"].cpu(), expected)
+    # The values themselves, recomputed independently for two matrices: capture what fc1 of the
+    # first and of the second block receive on the same batches and reduce it by hand.
+    # collect_input_absmax() left the model in eval mode, so this second pass sees the
+    # activations of the deterministic model. The second block matters: the only dropout of
+    # the model follows the MLP of a block, so the input of the first block is the same with
+    # dropout on or off, and statistics recorded in train mode would differ only further up.
+    for block in (0, 1):
+        seen = []
+        handle = model.layers[block].fc1.register_forward_pre_hook(
+            lambda module, args: seen.append(args[0].detach()))
+        with torch.no_grad():
+            for batch in batches:
+                model(batch)
+        handle.remove()
+        # each captured tensor is (batch, sequence, 64): max of |x| over batch and sequence,
+        # then over the two batches, leaves one value per input channel
+        expected = torch.stack([x.abs().flatten(0, -2).amax(0) for x in seen]).amax(0)
+        assert torch.allclose(stats[f"layers.{block}.fc1"].cpu(), expected), block
 
     # fraction 0 protects nothing; 1% of 256 channels is 2.56, rounded to 3; any non-zero
     # fraction protects at least one channel (0.1% of 64 would round to 0)
     assert n_protected(256, 0.0) == 0 and n_protected(256, 0.01) == 3 and n_protected(64, 0.001) == 1
+    # a fraction is a share of the channels: 1.5 (150%, or a percentage typed as a fraction) is
+    # an error and not silently "all channels"; exactly 1 is allowed and means every channel
+    with pytest.raises(ValueError):
+        n_protected(64, 1.5)
+    assert n_protected(64, 1.0) == 64
     # "activation" picks the k channels with the largest statistic, returned sorted by index
     by_act = select_channels(model, 0.05, "activation", activation_stats=stats)
     top = torch.topk(stats["layers.0.fc2"], n_protected(256, 0.05)).indices.sort().values
@@ -559,6 +587,13 @@ def test_calibration_statistics_and_channel_selection():
     g = torch.Generator().manual_seed(0)
     by_rand = select_channels(model, 0.05, "random", generator=g)
     assert {k: len(v) for k, v in by_rand.items()} == {k: len(v) for k, v in by_act.items()}
+    # Every mode returns k DISTINCT columns. A draw with replacement would protect fewer
+    # channels than the other modes while being charged the same storage, and the random
+    # control would no longer be size-matched. Half of the channels makes repeats in such a
+    # draw practically certain.
+    for mode in ("activation", "weight", "random"):
+        chosen = select_channels(model, 0.5, mode, activation_stats=stats, generator=torch.Generator().manual_seed(1))
+        assert all(len(set(index.tolist())) == len(index) for index in chosen.values()), mode
 
     # the selection plugs into quantize_model(): the FP16 columns and their indices appear in
     # the storage accounting and the protected model still produces finite logits
